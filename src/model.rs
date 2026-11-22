@@ -32,10 +32,14 @@ impl Note {
     }
 }
 
-/// A parameter sent as a CC before a step's notes.
+/// CC values are 14-bit, 0 to `MAX_VALUE`.
+pub const MAX_VALUE: i16 = 16383;
+pub const CENTRE: i16 = 8192;
+
+/// A parameter sent as a CC or NRPN before a step's notes, as the instrument profile maps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Cc {
-    /// In semitones, −12 to +12.
+    /// ±1 octave about `CENTRE`.
     Tune,
     Position,
     Density,
@@ -45,26 +49,17 @@ pub enum Cc {
 
 impl Cc {
     pub const ALL: [Cc; 5] = [Cc::Tune, Cc::Position, Cc::Density, Cc::Grain, Cc::Spray];
+}
 
-    /// The GR-1's CC number.
-    pub fn number(self) -> u8 {
-        match self {
-            Cc::Tune => 67,
-            Cc::Position => 2,
-            Cc::Density => 3,
-            Cc::Grain => 4,
-            Cc::Spray => 5,
-        }
-    }
+/// The tune value for `semitones`, −12 to +12.
+pub fn tune(semitones: i16) -> i16 {
+    let offset = (f64::from(semitones) * f64::from(CENTRE) / 12.0).round() as i16;
+    (CENTRE + offset).clamp(0, MAX_VALUE)
+}
 
-    /// The CC value for `value`: tune is 64 ± 5.33 per semitone, the rest 0–127 as is.
-    pub fn midi(self, value: i16) -> u8 {
-        let midi = match self {
-            Cc::Tune => 64 + (f64::from(value) * 64.0 / 12.0).round() as i16,
-            _ => value,
-        };
-        midi.clamp(0, 127) as u8
-    }
+/// The nearest semitone to a tune value.
+pub fn semitones(tune: i16) -> i16 {
+    (f64::from(tune - CENTRE) * 12.0 / f64::from(CENTRE)).round() as i16
 }
 
 /// A value per `Cc`, indexed by `Cc as usize`.
@@ -388,6 +383,19 @@ mod tests {
         assert_eq!(track.root, 0);
         assert_eq!(track.last_entered, vec![Note::new(60, 100)], "C3");
         assert!(!track.muted);
+    }
+
+    #[test]
+    fn tune_is_centre_8192_plus_682_67_per_semitone() {
+        assert_eq!(
+            [-12, -7, -1, 0, 1, 7, 12].map(tune),
+            [0, 3413, 7509, 8192, 8875, 12971, 16383]
+        );
+        for s in -12..=12 {
+            assert_eq!(semitones(tune(s)), s);
+        }
+        assert_eq!(semitones(8192 + 341), 0);
+        assert_eq!(semitones(8192 + 342), 1);
     }
 
     #[test]

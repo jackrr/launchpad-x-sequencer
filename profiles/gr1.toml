@@ -1,0 +1,7 @@
+# Tasty Chips GR-1. See docs/gr1-midi.md.
+name = "GR-1"
+tune = { nrpn = 67 }
+position = { nrpn = 2 }
+density = { cc = 3 }
+grain = { cc = 4 }
+spray = { cc = 5 }

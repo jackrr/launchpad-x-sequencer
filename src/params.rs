@@ -1,6 +1,9 @@
 use crate::edit_view::{ARROW, OFF, by_velocity, dim};
 use crate::launchpad::{Button, Control, Led, LedColour, Pad};
-use crate::model::{Cc, MAX_STEPS, Note, Step, Track, UNITS_PER_STEP};
+use crate::model::{
+    CENTRE, Cc, MAX_STEPS, MAX_VALUE, Note, Step, Track, UNITS_PER_STEP, semitones, tune,
+};
+use crate::profile::Profile;
 
 /// The bottom pad of a column with a lock on the step.
 pub const LOCKED: LedColour = LedColour::Rgb(20, 20, 20);
@@ -28,13 +31,17 @@ pub const FADERS: [Fader; 8] = [
 ];
 
 const MIDI_LEVELS: [i16; 7] = [18, 36, 54, 73, 91, 109, 127];
+/// n/7 of `MAX_VALUE`.
+const CC_LEVELS: [i16; 7] = [2340, 4681, 7021, 9362, 11702, 14042, 16383];
+const TUNE_SEMITONES: [i16; 7] = [-12, -7, -5, 0, 5, 7, 12];
 
 impl Fader {
     /// What rows 2–8 set.
     pub fn levels(self) -> [i16; 7] {
         match self {
-            Fader::Cc(Cc::Tune) => [-12, -7, -5, 0, 5, 7, 12],
-            Fader::Velocity | Fader::Cc(_) => MIDI_LEVELS,
+            Fader::Cc(Cc::Tune) => TUNE_SEMITONES.map(tune),
+            Fader::Cc(_) => CC_LEVELS,
+            Fader::Velocity => MIDI_LEVELS,
             Fader::Length => [2, 3, 6, 12, 24, 48, 96],
             Fader::Probability => [10, 25, 33, 50, 66, 75, 100],
         }
@@ -42,39 +49,38 @@ impl Fader {
 
     pub fn min(self) -> i16 {
         match self {
-            Fader::Cc(Cc::Tune) => -12,
-            Fader::Velocity => 1,
+            Fader::Velocity | Fader::Length => 1,
             Fader::Cc(_) | Fader::Probability => 0,
-            Fader::Length => 1,
         }
     }
 
     pub fn max(self) -> i16 {
         match self {
-            Fader::Cc(Cc::Tune) => 12,
-            Fader::Velocity | Fader::Cc(_) => 127,
+            Fader::Cc(_) => MAX_VALUE,
+            Fader::Velocity => 127,
             Fader::Length => (MAX_STEPS as u16 * UNITS_PER_STEP) as i16,
             Fader::Probability => 100,
         }
     }
 
+    /// Tune nudges in semitones.
     pub fn nudge(self, coarse: bool) -> i16 {
-        if !coarse {
-            return 1;
-        }
-        match self {
-            Fader::Cc(Cc::Tune) => 12,
-            Fader::Velocity | Fader::Cc(_) => 8,
-            Fader::Length => UNITS_PER_STEP as i16,
-            Fader::Probability => 10,
+        match (self, coarse) {
+            (Fader::Cc(Cc::Tune), false) => 1,
+            (Fader::Cc(Cc::Tune), true) => 12,
+            (Fader::Cc(_), false) => 128,
+            (Fader::Cc(_), true) => 1024,
+            (_, false) => 1,
+            (Fader::Velocity, true) => 8,
+            (Fader::Length, true) => UNITS_PER_STEP as i16,
+            (Fader::Probability, true) => 10,
         }
     }
 
     /// Where nudging starts with no value to start from.
     fn start(self) -> Option<i16> {
         match self {
-            Fader::Cc(Cc::Tune) => Some(0),
-            Fader::Cc(_) => Some(64),
+            Fader::Cc(_) => Some(CENTRE),
             Fader::Velocity | Fader::Length | Fader::Probability => None,
         }
     }
@@ -117,8 +123,11 @@ impl ParamPage {
     }
 
     /// Sets the pad's level, or clears with the bottom pad. Returns a base value that changed.
-    pub fn press(&mut self, track: &mut Track, pad: Pad) -> Option<Cc> {
+    pub fn press(&mut self, track: &mut Track, profile: &Profile, pad: Pad) -> Option<Cc> {
         let fader = FADERS[usize::from(pad.col() - 1)];
+        if !is_mapped(profile, fader) {
+            return None;
+        }
         let value = match pad.row() {
             1 if self.target == Target::Base && fader == Fader::Cc(Cc::Tune) => return None,
             1 => None,
@@ -129,14 +138,24 @@ impl ParamPage {
     }
 
     /// Moves the last-touched fader up or down, clamped. Returns a base value that changed.
-    pub fn nudge(&mut self, track: &mut Track, up: bool, coarse: bool) -> Option<Cc> {
-        let fader = self.touched?;
+    pub fn nudge(
+        &mut self,
+        track: &mut Track,
+        profile: &Profile,
+        up: bool,
+        coarse: bool,
+    ) -> Option<Cc> {
+        let fader = self.touched.filter(|f| is_mapped(profile, *f))?;
         let current = match self.shown(track, fader) {
             Shown::Set(v) | Shown::Base(v) => v,
             Shown::Unset => fader.start()?,
         };
-        let by = fader.nudge(coarse);
-        let value = (current + if up { by } else { -by }).clamp(fader.min(), fader.max());
+        let by = if up { 1 } else { -1 } * fader.nudge(coarse);
+        let value = if fader == Fader::Cc(Cc::Tune) {
+            tune((semitones(current) + by).clamp(-12, 12))
+        } else {
+            (current + by).clamp(fader.min(), fader.max())
+        };
         self.set(track, fader, Some(value))
     }
 
@@ -220,12 +239,12 @@ impl ParamPage {
     }
 
     /// Every pad and the four arrows.
-    pub fn leds(&self, track: &Track, hue: u8) -> Vec<Led> {
+    pub fn leds(&self, track: &Track, profile: &Profile, hue: u8) -> Vec<Led> {
         let mut leds: Vec<Led> = (1..=8)
             .flat_map(|row| (1..=8).map(move |col| Pad::new(row, col).unwrap()))
             .map(|pad| Led {
                 control: Control::Pad(pad),
-                colour: self.colour(track, hue, pad),
+                colour: self.colour(track, profile, hue, pad),
             })
             .collect();
         let nudge = if self.touched.is_some() { ARROW } else { OFF };
@@ -244,8 +263,11 @@ impl ParamPage {
         leds
     }
 
-    fn colour(&self, track: &Track, hue: u8, pad: Pad) -> LedColour {
+    fn colour(&self, track: &Track, profile: &Profile, hue: u8, pad: Pad) -> LedColour {
         let fader = FADERS[usize::from(pad.col() - 1)];
+        if !is_mapped(profile, fader) {
+            return OFF;
+        }
         if pad.row() == 1 {
             return match self.target {
                 Target::Base if fader == Fader::Cc(Cc::Tune) => OFF,
@@ -268,6 +290,13 @@ impl ParamPage {
         } else {
             lit
         }
+    }
+}
+
+fn is_mapped(profile: &Profile, fader: Fader) -> bool {
+    match fader {
+        Fader::Cc(cc) => profile.mapping(cc).is_some(),
+        Fader::Velocity | Fader::Length | Fader::Probability => true,
     }
 }
 
@@ -299,6 +328,10 @@ fn set_length<'a>(notes: impl Iterator<Item = &'a mut Note>, length: i16) {
 mod tests {
     use super::*;
     use crate::edit_view::HUES;
+
+    fn gr1() -> Profile {
+        Profile::gr1()
+    }
 
     const HUE: u8 = HUES[0];
     const VELOCITY: u8 = 1;
@@ -335,7 +368,7 @@ mod tests {
     }
 
     fn column(page: &ParamPage, track: &Track, col: u8) -> Vec<LedColour> {
-        let leds = page.leds(track, HUE);
+        let leds = page.leds(track, &gr1(), HUE);
         (1..=8)
             .map(|row| {
                 leds.iter()
@@ -347,7 +380,7 @@ mod tests {
     }
 
     fn arrow(page: &ParamPage, track: &Track, button: Button) -> LedColour {
-        let leds = page.leds(track, HUE);
+        let leds = page.leds(track, &gr1(), HUE);
         leds.iter()
             .find(|l| l.control == Control::Button(button))
             .unwrap()
@@ -378,22 +411,26 @@ mod tests {
         let at = |page: &mut ParamPage, track: &mut Track, col: u8| -> Vec<Shown> {
             (2..=8)
                 .map(|row| {
-                    page.press(track, pad(row, col));
+                    page.press(track, &gr1(), pad(row, col));
                     page.shown(track, FADERS[usize::from(col - 1)])
                 })
                 .collect()
         };
         let set = |vs: &[i16]| -> Vec<Shown> { vs.iter().map(|v| Shown::Set(*v)).collect() };
-        for col in [VELOCITY, POSITION, DENSITY, 5, SPRAY] {
+        assert_eq!(
+            at(&mut page, &mut track, VELOCITY),
+            set(&[18, 36, 54, 73, 91, 109, 127])
+        );
+        for col in [POSITION, DENSITY, 5, SPRAY] {
             assert_eq!(
                 at(&mut page, &mut track, col),
-                set(&[18, 36, 54, 73, 91, 109, 127]),
-                "column {col}"
+                set(&[2340, 4681, 7021, 9362, 11702, 14042, 16383]),
+                "column {col}: n/7 of 14 bits"
             );
         }
         assert_eq!(
             at(&mut page, &mut track, TUNE),
-            set(&[-12, -7, -5, 0, 5, 7, 12])
+            set(&[-12, -7, -5, 0, 5, 7, 12].map(tune))
         );
         assert_eq!(
             at(&mut page, &mut track, LENGTH),
@@ -411,11 +448,14 @@ mod tests {
         let mut track = Track::new(0);
         track.last_entered = vec![Note::new(60, 100), Note::new(64, 50)];
         let mut page = page(Target::Base);
-        assert_eq!(page.press(&mut track, pad(4, POSITION)), Some(Cc::Position));
-        assert_eq!(page.press(&mut track, pad(5, PROBABILITY)), None);
-        page.press(&mut track, pad(8, LENGTH));
-        page.press(&mut track, pad(5, VELOCITY));
-        assert_eq!(track.base[Cc::Position as usize], Some(54));
+        assert_eq!(
+            page.press(&mut track, &gr1(), pad(4, POSITION)),
+            Some(Cc::Position)
+        );
+        assert_eq!(page.press(&mut track, &gr1(), pad(5, PROBABILITY)), None);
+        page.press(&mut track, &gr1(), pad(8, LENGTH));
+        page.press(&mut track, &gr1(), pad(5, VELOCITY));
+        assert_eq!(track.base[Cc::Position as usize], Some(7021));
         assert_eq!(track.probability, 50);
         assert_eq!(
             track.last_entered,
@@ -440,9 +480,9 @@ mod tests {
         let mut track = Track::new(0);
         let mut page = page(Target::Base);
         for col in [VELOCITY, POSITION, LENGTH, PROBABILITY] {
-            page.press(&mut track, pad(1, col));
+            page.press(&mut track, &gr1(), pad(1, col));
         }
-        assert_eq!(page.press(&mut track, pad(1, TUNE)), None);
+        assert_eq!(page.press(&mut track, &gr1(), pad(1, TUNE)), None);
         assert_eq!(track.base, [None, Some(0), None, None, None]);
         assert_eq!(track.probability, 0);
         assert_eq!(
@@ -464,19 +504,19 @@ mod tests {
         let mut page = page(steps(&[3]));
         assert_eq!(page.shown(&track, Fader::Cc(Cc::Density)), Shown::Base(20));
         assert_eq!(
-            page.press(&mut track, pad(8, DENSITY)),
+            page.press(&mut track, &gr1(), pad(8, DENSITY)),
             None,
             "not a base value"
         );
         let step = &track.edited().steps[3];
-        assert_eq!(step.locks[Cc::Density as usize], Some(127));
-        assert_eq!(track.cc_value(step, Cc::Density), Some(127));
+        assert_eq!(step.locks[Cc::Density as usize], Some(16383));
+        assert_eq!(track.cc_value(step, Cc::Density), Some(16383));
         assert_eq!(
             track.cc_value(&track.edited().steps[4], Cc::Density),
             Some(20)
         );
         assert_eq!(track.base[Cc::Density as usize], Some(20));
-        page.press(&mut track, pad(1, DENSITY));
+        page.press(&mut track, &gr1(), pad(1, DENSITY));
         assert_eq!(track.edited().steps[3].locks, [None; 5]);
         assert_eq!(page.shown(&track, Fader::Cc(Cc::Density)), Shown::Base(20));
     }
@@ -487,11 +527,11 @@ mod tests {
         track.probability = 75;
         let mut page = page(steps(&[0]));
         assert_eq!(page.shown(&track, Fader::Probability), Shown::Base(75));
-        page.press(&mut track, pad(2, PROBABILITY));
+        page.press(&mut track, &gr1(), pad(2, PROBABILITY));
         assert_eq!(track.edited().steps[0].probability, Some(10));
         assert_eq!(track.step_probability(&track.edited().steps[0]), 10);
         assert_eq!(track.step_probability(&track.edited().steps[1]), 75);
-        page.press(&mut track, pad(1, PROBABILITY));
+        page.press(&mut track, &gr1(), pad(1, PROBABILITY));
         assert_eq!(track.edited().steps[0].probability, None);
     }
 
@@ -500,11 +540,11 @@ mod tests {
         let mut track = track_with(&[(0, vec![Note::new(60, 100)]), (5, vec![Note::new(60, 40)])]);
         let mut page = page(steps(&[5, 0]));
         assert_eq!(page.shown(&track, Fader::Velocity), Shown::Set(100));
-        page.press(&mut track, pad(3, TUNE));
-        page.press(&mut track, pad(2, VELOCITY));
+        page.press(&mut track, &gr1(), pad(3, TUNE));
+        page.press(&mut track, &gr1(), pad(2, VELOCITY));
         for i in [0, 5] {
             let step = &track.edited().steps[i];
-            assert_eq!(step.locks[Cc::Tune as usize], Some(-7));
+            assert_eq!(step.locks[Cc::Tune as usize], Some(tune(-7)));
             assert_eq!(step.notes[0].velocity, 18);
         }
     }
@@ -513,14 +553,14 @@ mod tests {
     fn velocity_scales_every_note_so_the_loudest_takes_the_level() {
         let mut track = track_with(&[(0, vec![Note::new(60, 100), Note::new(64, 50)])]);
         let mut page = page(steps(&[0]));
-        page.press(&mut track, pad(8, VELOCITY));
+        page.press(&mut track, &gr1(), pad(8, VELOCITY));
         let v: Vec<u8> = track.edited().steps[0]
             .notes
             .iter()
             .map(|n| n.velocity)
             .collect();
         assert_eq!(v, vec![127, 64]);
-        page.press(&mut track, pad(1, VELOCITY));
+        page.press(&mut track, &gr1(), pad(1, VELOCITY));
         let v: Vec<u8> = track.edited().steps[0]
             .notes
             .iter()
@@ -537,9 +577,9 @@ mod tests {
             note: Some(64),
         });
         assert_eq!(page.shown(&track, Fader::Velocity), Shown::Set(50));
-        page.press(&mut track, pad(8, VELOCITY));
-        page.press(&mut track, pad(5, LENGTH));
-        page.press(&mut track, pad(4, POSITION));
+        page.press(&mut track, &gr1(), pad(8, VELOCITY));
+        page.press(&mut track, &gr1(), pad(5, LENGTH));
+        page.press(&mut track, &gr1(), pad(4, POSITION));
         let step = &track.edited().steps[0];
         assert_eq!(step.notes[0], Note::new(60, 100));
         assert_eq!(
@@ -552,7 +592,7 @@ mod tests {
         );
         assert_eq!(
             step.locks[Cc::Position as usize],
-            Some(54),
+            Some(7021),
             "locks are per step"
         );
     }
@@ -561,9 +601,9 @@ mod tests {
     fn length_sets_every_note_on_the_step_and_its_bottom_pad_is_the_minimum() {
         let mut track = track_with(&[(0, vec![Note::new(60, 100), Note::new(64, 50)])]);
         let mut page = page(steps(&[0]));
-        page.press(&mut track, pad(3, LENGTH));
+        page.press(&mut track, &gr1(), pad(3, LENGTH));
         assert!(track.edited().steps[0].notes.iter().all(|n| n.length == 3));
-        page.press(&mut track, pad(1, LENGTH));
+        page.press(&mut track, &gr1(), pad(1, LENGTH));
         assert!(track.edited().steps[0].notes.iter().all(|n| n.length == 1));
     }
 
@@ -571,39 +611,50 @@ mod tests {
     fn nudge_steps_the_last_touched_fader_finely_or_coarsely_and_clamps() {
         let mut track = Track::new(0);
         let mut page = page(Target::Base);
-        assert_eq!(page.nudge(&mut track, true, false), None, "nothing touched");
-        page.press(&mut track, pad(5, POSITION));
-        assert_eq!(page.nudge(&mut track, true, false), Some(Cc::Position));
-        assert_eq!(track.base[Cc::Position as usize], Some(74));
-        page.nudge(&mut track, false, true);
-        assert_eq!(track.base[Cc::Position as usize], Some(66));
-        page.press(&mut track, pad(8, POSITION));
-        page.nudge(&mut track, true, true);
-        assert_eq!(track.base[Cc::Position as usize], Some(127), "clamped");
+        assert_eq!(
+            page.nudge(&mut track, &gr1(), true, false),
+            None,
+            "nothing touched"
+        );
+        page.press(&mut track, &gr1(), pad(5, POSITION));
+        assert_eq!(
+            page.nudge(&mut track, &gr1(), true, false),
+            Some(Cc::Position)
+        );
+        assert_eq!(track.base[Cc::Position as usize], Some(9362 + 128));
+        page.nudge(&mut track, &gr1(), false, true);
+        assert_eq!(track.base[Cc::Position as usize], Some(9362 + 128 - 1024));
+        page.press(&mut track, &gr1(), pad(8, POSITION));
+        page.nudge(&mut track, &gr1(), true, true);
+        assert_eq!(track.base[Cc::Position as usize], Some(16383), "clamped");
+
+        page.press(&mut track, &gr1(), pad(5, TUNE));
+        page.nudge(&mut track, &gr1(), true, false);
+        assert_eq!(track.base[Cc::Tune as usize], Some(tune(1)));
+        page.nudge(&mut track, &gr1(), true, true);
+        assert_eq!(track.base[Cc::Tune as usize], Some(tune(12)), "clamped");
+        page.nudge(&mut track, &gr1(), false, true);
+        assert_eq!(track.base[Cc::Tune as usize], Some(tune(0)));
 
         let mut sizes = Vec::new();
-        for col in [VELOCITY, TUNE, LENGTH, PROBABILITY] {
-            page.press(&mut track, pad(5, col));
+        for col in [VELOCITY, LENGTH, PROBABILITY] {
+            page.press(&mut track, &gr1(), pad(5, col));
             let fader = FADERS[usize::from(col - 1)];
             let value = |p: &ParamPage, t: &Track| match p.shown(t, fader) {
                 Shown::Set(v) => v,
                 other => panic!("{other:?}"),
             };
             let start = value(&page, &track);
-            page.nudge(&mut track, true, false);
+            page.nudge(&mut track, &gr1(), true, false);
             let fine = value(&page, &track) - start;
-            page.nudge(&mut track, true, true);
+            page.nudge(&mut track, &gr1(), true, true);
             sizes.push((fine, value(&page, &track) - start - fine));
         }
-        assert_eq!(
-            sizes,
-            vec![(1, 8), (1, 11), (1, 6), (1, 10)],
-            "tune clamps at +12"
-        );
+        assert_eq!(sizes, vec![(1, 8), (1, 6), (1, 10)]);
 
-        page.press(&mut track, pad(2, PROBABILITY));
+        page.press(&mut track, &gr1(), pad(2, PROBABILITY));
         for _ in 0..3 {
-            page.nudge(&mut track, false, true);
+            page.nudge(&mut track, &gr1(), false, true);
         }
         assert_eq!(track.probability, 0);
     }
@@ -613,21 +664,24 @@ mod tests {
         let mut track = track_with(&[(0, vec![Note::new(60, 100)])]);
         track.base[Cc::Spray as usize] = Some(30);
         let mut page = page(steps(&[0]));
-        page.press(&mut track, pad(1, SPRAY));
-        page.nudge(&mut track, true, false);
-        assert_eq!(track.edited().steps[0].locks[Cc::Spray as usize], Some(31));
+        page.press(&mut track, &gr1(), pad(1, SPRAY));
+        page.nudge(&mut track, &gr1(), true, false);
+        assert_eq!(track.edited().steps[0].locks[Cc::Spray as usize], Some(158));
         assert_eq!(track.base[Cc::Spray as usize], Some(30));
-        page.press(&mut track, pad(1, TUNE));
-        page.nudge(&mut track, false, false);
-        assert_eq!(track.edited().steps[0].locks[Cc::Tune as usize], Some(-1));
-        page.press(&mut track, pad(1, DENSITY));
-        page.nudge(&mut track, true, false);
+        page.press(&mut track, &gr1(), pad(1, TUNE));
+        page.nudge(&mut track, &gr1(), false, false);
+        assert_eq!(
+            track.edited().steps[0].locks[Cc::Tune as usize],
+            Some(tune(-1))
+        );
+        page.press(&mut track, &gr1(), pad(1, DENSITY));
+        page.nudge(&mut track, &gr1(), true, false);
         assert_eq!(
             track.edited().steps[0].locks[Cc::Density as usize],
-            Some(65)
+            Some(8320)
         );
-        page.press(&mut track, pad(1, PROBABILITY));
-        page.nudge(&mut track, false, false);
+        page.press(&mut track, &gr1(), pad(1, PROBABILITY));
+        page.nudge(&mut track, &gr1(), false, false);
         assert_eq!(track.edited().steps[0].probability, Some(99));
     }
 
@@ -635,8 +689,8 @@ mod tests {
     fn velocity_and_length_on_an_empty_step_do_nothing() {
         let mut track = Track::new(0);
         let mut page = page(steps(&[0]));
-        page.press(&mut track, pad(5, VELOCITY));
-        page.nudge(&mut track, true, false);
+        page.press(&mut track, &gr1(), pad(5, VELOCITY));
+        page.nudge(&mut track, &gr1(), true, false);
         assert_eq!(track.edited().steps[0], Step::default());
         assert_eq!(column(&page, &track, VELOCITY)[1..], [OFF; 7]);
     }
@@ -644,8 +698,8 @@ mod tests {
     #[test]
     fn set_values_light_a_bright_bar_base_values_dim_and_unset_nothing() {
         let mut track = track_with(&[(0, vec![Note::new(60, 100)])]);
-        track.base[Cc::Position as usize] = Some(54);
-        track.edited_mut().steps[0].locks[Cc::Spray as usize] = Some(80);
+        track.base[Cc::Position as usize] = Some(7021);
+        track.edited_mut().steps[0].locks[Cc::Spray as usize] = Some(9500);
         let page = page(steps(&[0]));
         let bright = by_velocity(HUE, 127);
         assert_eq!(
@@ -655,7 +709,7 @@ mod tests {
         assert_eq!(
             column(&page, &track, SPRAY),
             vec![LOCKED, bright, bright, bright, bright, OFF, OFF, OFF],
-            "80 lights up to 73"
+            "9500 lights up to 9362"
         );
         assert_eq!(column(&page, &track, DENSITY), vec![OFF; 8], "unset");
         assert_eq!(
@@ -673,7 +727,7 @@ mod tests {
         let mut page = page(steps(&[0]));
         assert_eq!(arrow(&page, &track, Button::Up), OFF);
         assert_eq!(arrow(&page, &track, Button::Down), OFF);
-        page.press(&mut track, pad(4, TUNE));
+        page.press(&mut track, &gr1(), pad(4, TUNE));
         let flash = LedColour::Flashing { a: HUE, b: 0 };
         let bright = by_velocity(HUE, 127);
         assert_eq!(
@@ -689,16 +743,39 @@ mod tests {
     }
 
     #[test]
-    fn tune_is_cc_67_at_64_plus_5_33_per_semitone_and_the_rest_are_cc_2_to_5() {
+    fn nudging_tune_snaps_to_the_nearest_semitone() {
+        let mut track = Track::new(0);
+        let mut page = page(Target::Base);
+        page.press(&mut track, &gr1(), pad(5, TUNE));
+        track.base[Cc::Tune as usize] = Some(tune(2) + 200);
+        page.nudge(&mut track, &gr1(), false, false);
+        assert_eq!(track.base[Cc::Tune as usize], Some(tune(1)));
+    }
+
+    #[test]
+    fn a_fader_the_profile_leaves_out_is_dark_and_ignored() {
+        let profile = Profile::parse("name = \"x\"\nposition = { cc = 1 }").unwrap();
+        let mut track = track_with(&[(0, vec![Note::new(60, 100)])]);
+        track.base[Cc::Density as usize] = Some(7021);
+        let mut page = page(Target::Base);
+        assert_eq!(page.press(&mut track, &profile, pad(5, DENSITY)), None);
+        assert_eq!(page.nudge(&mut track, &profile, true, false), None);
+        assert_eq!(track.base[Cc::Density as usize], Some(7021));
+        let leds = page.leds(&track, &profile, HUE);
+        for col in [TUNE, DENSITY, 5, SPRAY] {
+            for row in 1..=8 {
+                let led = leds
+                    .iter()
+                    .find(|l| l.control == Control::Pad(pad(row, col)));
+                assert_eq!(led.unwrap().colour, OFF, "({row}, {col})");
+            }
+        }
+        page.press(&mut track, &profile, pad(5, POSITION));
+        page.press(&mut track, &profile, pad(5, DENSITY));
         assert_eq!(
-            Cc::ALL.map(Cc::number),
-            [67, 2, 3, 4, 5],
-            "tune, position, density, grain, spray"
+            page.nudge(&mut track, &profile, true, false),
+            Some(Cc::Position),
+            "still nudges the last mapped fader"
         );
-        assert_eq!(
-            [-12, -7, -1, 0, 1, 5, 12].map(|s| Cc::Tune.midi(s)),
-            [0, 27, 59, 64, 69, 91, 127]
-        );
-        assert_eq!(Cc::Position.midi(54), 54);
     }
 }

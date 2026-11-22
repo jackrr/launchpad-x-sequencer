@@ -7,6 +7,7 @@ pub mod midir_port;
 pub mod model;
 pub mod palette;
 pub mod params;
+pub mod profile;
 pub mod runner;
 pub mod scheduler;
 pub mod settings;

@@ -29,22 +29,35 @@ pub enum Launchpad {
     Real,
 }
 
-pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Launchpad, String> {
-    let mut launchpad = Launchpad::Sim;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Args {
+    pub launchpad: Launchpad,
+    /// The instrument profile's name.
+    pub profile: String,
+}
+
+pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
+    let mut parsed = Args {
+        launchpad: Launchpad::Sim,
+        profile: "gr1".to_string(),
+    };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--launchpad" => {
-                launchpad = match args.next().as_deref() {
+                parsed.launchpad = match args.next().as_deref() {
                     Some("sim") => Launchpad::Sim,
                     Some("real") => Launchpad::Real,
                     other => return Err(format!("--launchpad takes sim or real, got {other:?}")),
                 }
             }
+            "--profile" => {
+                parsed.profile = args.next().ok_or("--profile takes a profile name")?;
+            }
             _ => return Err(format!("unknown argument {arg:?}")),
         }
     }
-    Ok(launchpad)
+    Ok(parsed)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +87,12 @@ fn hex(message: &[u8]) -> String {
 
 /// A short reading of a channel message, empty for anything else.
 pub fn describe(message: &[u8]) -> String {
+    if let [status @ 0xB0..=0xBF, data @ ..] = message
+        && !data.is_empty()
+        && data.len() % 2 == 0
+    {
+        return describe_ccs((status & 0x0F) + 1, data);
+    }
     let &[status, a, b] = message else {
         return String::new();
     };
@@ -82,10 +101,30 @@ pub fn describe(message: &[u8]) -> String {
         0x90 if b > 0 => format!("NoteOn ch{ch} {} v{b}", note_name(a)),
         0x80 | 0x90 => format!("NoteOff ch{ch} {}", note_name(a)),
         0xA0 => format!("PolyAT ch{ch} {} {b}", note_name(a)),
-        0xB0 => format!("CC ch{ch} {a} {b}"),
         0xE0 => format!("Bend ch{ch} {}", ((b as i32) << 7 | a as i32) - 8192),
         _ => String::new(),
     }
+}
+
+/// CCs in running status, reading each 99/98/6/38 run as one NRPN.
+fn describe_ccs(ch: u8, mut data: &[u8]) -> String {
+    let mut parts = Vec::new();
+    loop {
+        data = match data {
+            [99, n1, 98, n2, 6, v1, 38, v2, rest @ ..] => {
+                let n = u16::from(*n1) << 7 | u16::from(*n2);
+                let v = u16::from(*v1) << 7 | u16::from(*v2);
+                parts.push(format!("NRPN {n}={v}"));
+                rest
+            }
+            [number, value, rest @ ..] => {
+                parts.push(format!("{number} {value}"));
+                rest
+            }
+            _ => break,
+        };
+    }
+    format!("CC ch{ch} {}", parts.join(", "))
 }
 
 /// C3 = 60.
@@ -445,14 +484,24 @@ mod tests {
     }
 
     #[test]
-    fn launchpad_flag_defaults_to_the_simulator() {
+    fn launchpad_flag_defaults_to_the_simulator_and_profile_to_gr1() {
         let args = |a: &[&str]| parse_args(a.iter().map(|s| s.to_string()));
-        assert_eq!(args(&[]), Ok(Launchpad::Sim));
-        assert_eq!(args(&["--launchpad", "sim"]), Ok(Launchpad::Sim));
-        assert_eq!(args(&["--launchpad", "real"]), Ok(Launchpad::Real));
+        let launchpad = |a: &[&str]| args(a).map(|a| a.launchpad);
+        assert_eq!(launchpad(&[]), Ok(Launchpad::Sim));
+        assert_eq!(launchpad(&["--launchpad", "sim"]), Ok(Launchpad::Sim));
+        assert_eq!(launchpad(&["--launchpad", "real"]), Ok(Launchpad::Real));
         assert!(args(&["--launchpad"]).is_err());
         assert!(args(&["--launchpad", "usb"]).is_err());
         assert!(args(&["--verbose"]).is_err());
+        assert_eq!(args(&[]).unwrap().profile, "gr1");
+        assert_eq!(
+            args(&["--profile", "generic", "--launchpad", "real"]),
+            Ok(Args {
+                launchpad: Launchpad::Real,
+                profile: "generic".to_string()
+            })
+        );
+        assert!(args(&["--profile"]).is_err());
     }
 
     #[test]
@@ -621,6 +670,10 @@ mod tests {
         assert_eq!(describe(&[0x9F, 61, 0]), "NoteOff ch16 C#3");
         assert_eq!(describe(&[0x81, 0, 0]), "NoteOff ch2 C-2");
         assert_eq!(describe(&[0xB0, 74, 3]), "CC ch1 74 3");
+        assert_eq!(
+            describe(&[0xB1, 99, 0, 98, 2, 6, 0x7E, 38, 0x35, 3, 127]),
+            "CC ch2 NRPN 2=16181, 3 127"
+        );
         assert_eq!(describe(&[0xE0, 0, 0x40]), "Bend ch1 0");
         assert_eq!(describe(&[0xFC]), "");
         assert_eq!(note_name(127), "G8");

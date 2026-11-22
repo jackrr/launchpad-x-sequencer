@@ -8,6 +8,7 @@ use crate::launchpad::{Button, Control, Input, Led, LedColour, Output, Pad};
 use crate::midi_port::{MidiError, MidiPort};
 use crate::model::{Cc, Pattern, Project, TRACKS, Track};
 use crate::params::{ParamPage, Target};
+use crate::profile::Profile;
 use crate::scheduler::{Scheduler, Voice};
 use crate::settings::Settings;
 
@@ -120,8 +121,10 @@ pub struct Sequencer<L: MidiPort, I: MidiPort> {
     held_track: Option<Source<usize>>,
     /// What each control was last sent.
     shown: HashMap<Control, LedColour>,
-    /// What each (channel, CC) was last sent since play.
-    cc_sent: HashMap<(u8, Cc), u8>,
+    /// Per instrument port.
+    profiles: Vec<Profile>,
+    /// What each (port, channel, CC) last put on the wire since play.
+    cc_sent: HashMap<(usize, u8, Cc), u16>,
     rng: Rng,
 }
 
@@ -145,6 +148,7 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
             held_pattern: None,
             held_track: None,
             shown: HashMap::new(),
+            profiles: vec![Profile::gr1(); PORTS],
             cc_sent: HashMap::new(),
             rng: Rng::from_time(),
         };
@@ -182,6 +186,12 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
         self.rng = Rng(seed.max(1));
     }
 
+    /// Every port starts with the GR-1 profile.
+    pub fn set_profile(&mut self, port: usize, profile: Profile) -> Result<(), MidiError> {
+        self.profiles[port] = profile;
+        self.draw()
+    }
+
     /// Ticks since play; 0 is step 1. `None` while stopped.
     pub fn position(&self) -> Option<Tick> {
         self.position
@@ -217,7 +227,10 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
             Screen::Edit => self.view.leds(self.track(), hue, self.playhead()),
             Screen::Pattern => self.pattern_leds(),
             Screen::Settings => self.settings.leds(self.track(), hue, PORTS),
-            Screen::Params => self.params.leds(self.track(), hue),
+            Screen::Params => {
+                let track = self.track();
+                self.params.leds(track, &self.profiles[track.port], hue)
+            }
         };
         let lit = |on: bool, colour| if on { colour } else { OFF };
         leds.push(Led {
@@ -356,12 +369,17 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
     /// Sends the selected track's base value for `cc` now.
     fn send_base(&mut self, cc: Cc) -> Result<(), MidiError> {
         let track = &self.project.tracks[self.selected];
-        let Some(value) = track.base[cc as usize] else {
+        let (Some(value), Some(mapping)) = (
+            track.base[cc as usize],
+            self.profiles[track.port].mapping(cc),
+        ) else {
             return Ok(());
         };
-        let (channel, midi) = (track.channel, cc.midi(value));
-        self.cc_sent.insert((channel, cc), midi);
-        self.instrument.send(&[0xB0 | channel, cc.number(), midi])
+        let key = (track.port, track.channel, cc);
+        self.cc_sent.insert(key, mapping.wire(value));
+        let mut message = vec![0xB0 | track.channel];
+        message.extend(mapping.data(value));
+        self.instrument.send(&message)
     }
 
     /// A Shift tap toggles the track's mute.
@@ -434,7 +452,7 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
             }
             Screen::Params => {
                 if !self.shift
-                    && let Some(cc) = self.params.press(track, pad)
+                    && let Some(cc) = self.params.press(track, &self.profiles[track.port], pad)
                 {
                     self.send_base(cc)?;
                 }
@@ -513,14 +531,20 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
             if !self.rng.roll(track.step_probability(step)) {
                 continue;
             }
+            let profile = &self.profiles[track.port];
+            let mut message = vec![0xB0 | track.channel];
             for cc in Cc::ALL {
-                let Some(midi) = track.cc_value(step, cc).map(|v| cc.midi(v)) else {
+                let (Some(value), Some(mapping)) = (track.cc_value(step, cc), profile.mapping(cc))
+                else {
                     continue;
                 };
-                if self.cc_sent.insert((track.channel, cc), midi) != Some(midi) {
-                    self.instrument
-                        .send(&[0xB0 | track.channel, cc.number(), midi])?;
+                let wire = mapping.wire(value);
+                if self.cc_sent.insert((track.port, track.channel, cc), wire) != Some(wire) {
+                    message.extend(mapping.data(value));
                 }
+            }
+            if message.len() > 1 {
+                self.instrument.send(&message)?;
             }
             for note in &step.notes {
                 let voice = Voice {
@@ -612,7 +636,9 @@ impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
                         let track = &mut self.project.tracks[self.selected];
                         let up = button == Button::Up;
                         if (up || button == Button::Down)
-                            && let Some(cc) = self.params.nudge(track, up, self.shift)
+                            && let Some(cc) =
+                                self.params
+                                    .nudge(track, &self.profiles[track.port], up, self.shift)
                         {
                             self.send_base(cc)?;
                         }
@@ -1887,6 +1913,19 @@ mod tests {
         vec![0xB0 | (channel - 1), number, value]
     }
 
+    /// One NRPN in running status.
+    fn nrpn(channel: u8, number: u16, value: u16) -> Vec<u8> {
+        let mut m = vec![0xB0 | (channel - 1)];
+        m.extend(nrpn_data(number, value));
+        m
+    }
+
+    fn nrpn_data(number: u16, value: u16) -> [u8; 8] {
+        let hi_lo = |v: u16| ((v >> 7) as u8, (v & 0x7F) as u8);
+        let ((n1, n2), (v1, v2)) = (hi_lo(number), hi_lo(value));
+        [99, n1, 98, n2, 6, v1, 38, v2]
+    }
+
     /// Holds `steps`, taps Custom, then releases them.
     fn open_params_on(h: &mut Harness, steps: &[Pad]) {
         for p in steps {
@@ -1947,10 +1986,13 @@ mod tests {
         h.tap_button(Button::Custom);
         h.press(pad(4, 3));
         h.press(pad(8, 2));
-        assert_eq!(ccs(&h), vec![(0, cc(1, 2, 54)), (0, cc(1, 67, 127))]);
+        assert_eq!(
+            ccs(&h),
+            vec![(0, nrpn(1, 2, 7021)), (0, nrpn(1, 67, 16383))]
+        );
         assert_eq!(
             h.app.project().tracks[0].base[Cc::Position as usize],
-            Some(54)
+            Some(7021)
         );
     }
 
@@ -1965,8 +2007,11 @@ mod tests {
         h.tap_button(Button::Down);
         shift_up(&mut h);
         h.tap_button(Button::Down);
-        let values: Vec<u8> = ccs(&h).into_iter().map(|(_, m)| m[2]).collect();
-        assert_eq!(values, vec![54, 55, 63, 55, 54]);
+        let values: Vec<u16> = ccs(&h)
+            .into_iter()
+            .map(|(_, m)| u16::from(m[6]) << 7 | u16::from(m[8]))
+            .collect();
+        assert_eq!(values, vec![7021, 7149, 8173, 7149, 7021]);
         assert_eq!(h.sim.led(Control::Button(Button::Up)), ARROW);
         assert_eq!(h.app.view().octave(), 0, "the keyboard did not move");
     }
@@ -1993,13 +2038,13 @@ mod tests {
             sent,
             vec![
                 (1, note_on(1, note("C3"), 100)),
-                (7, cc(1, 2, 127)),
+                (7, nrpn(1, 2, 16383)),
                 (7, note_on(1, note("E3"), 100)),
-                (13, cc(1, 2, 54)),
+                (13, nrpn(1, 2, 7021)),
                 (13, note_on(1, note("G3"), 100)),
                 (19, note_on(1, note("C4"), 100)),
             ],
-            "54 was already sent; unchanged values are not resent"
+            "7021 was already sent; unchanged values are not resent"
         );
     }
 
@@ -2014,7 +2059,7 @@ mod tests {
         h.instrument.clear();
         h.session();
         h.advance(1);
-        assert_eq!(ccs(&h), vec![(3, cc(1, 2, 54))]);
+        assert_eq!(ccs(&h), vec![(3, nrpn(1, 2, 7021))]);
     }
 
     #[test]
@@ -2026,7 +2071,7 @@ mod tests {
         h.advance(48);
         assert_eq!(
             ccs(&h),
-            vec![(7, cc(1, 67, 64))],
+            vec![(7, nrpn(1, 67, 8192))],
             "sent once, kept through the loop"
         );
     }
@@ -2110,8 +2155,80 @@ mod tests {
         h.press(pad(3, 4));
         assert_eq!(
             h.app.project().tracks[1].base[Cc::Density as usize],
-            Some(36)
+            Some(4681)
         );
-        assert_eq!(ccs(&h), vec![(0, cc(2, 3, 36))]);
+        assert_eq!(ccs(&h), vec![(0, cc(2, 3, 36))], "4681 >> 7");
+    }
+
+    #[test]
+    fn a_steps_locks_go_out_as_one_running_status_message_before_its_notes() {
+        let mut h = arpeggio();
+        open_params_on(&mut h, &[pad(8, 2)]);
+        h.press(pad(8, 2));
+        h.press(pad(4, 3));
+        h.press(pad(8, 4));
+        h.press(pad(2, 6));
+        h.tap_button(Button::Custom);
+        h.session();
+        h.advance(55);
+        let mut locks = vec![0xB0];
+        locks.extend(nrpn_data(67, 16383));
+        locks.extend(nrpn_data(2, 7021));
+        locks.extend([3, 127, 5, 18]);
+        let sent: Vec<Sent> = h
+            .instrument
+            .sent_without_clock()
+            .into_iter()
+            .filter(|(t, m)| (*t == 7 && m[0] != 0x80) || m[0] == 0xB0)
+            .collect();
+        assert_eq!(
+            sent,
+            vec![(7, locks), (7, note_on(1, note("E3"), 100))],
+            "tune, position, density, spray; nothing resent on the next loop"
+        );
+    }
+
+    #[test]
+    fn a_cc_is_resent_only_when_its_7_bits_change_and_an_nrpn_when_its_14_bits_do() {
+        let mut project = arpeggio_project();
+        let steps = &mut project.tracks[0].patterns[0].steps;
+        for (i, (density, position)) in [(128, 130), (200, 200), (256, 200)].into_iter().enumerate()
+        {
+            steps[i].locks[Cc::Density as usize] = Some(density);
+            steps[i].locks[Cc::Position as usize] = Some(position);
+        }
+        let mut h = Harness::with(project);
+        h.session();
+        h.advance(13);
+        let mut first = vec![0xB0];
+        first.extend(nrpn_data(2, 130));
+        first.extend([3, 1]);
+        assert_eq!(
+            ccs(&h),
+            vec![(1, first), (7, nrpn(1, 2, 200)), (13, cc(1, 3, 2))]
+        );
+    }
+
+    #[test]
+    fn another_profile_maps_the_faders_to_its_own_numbers() {
+        let mut h = arpeggio();
+        h.app.set_profile(0, Profile::generic()).unwrap();
+        h.tap_button(Button::Custom);
+        h.press(pad(5, 2));
+        h.press(pad(8, 3));
+        assert_eq!(ccs(&h), vec![(0, cc(1, 20, 64)), (0, cc(1, 16, 127))]);
+    }
+
+    #[test]
+    fn a_fader_the_profile_leaves_out_is_never_sent() {
+        let mut project = arpeggio_project();
+        project.tracks[0].base[Cc::Tune as usize] = Some(0);
+        project.tracks[0].base[Cc::Density as usize] = Some(16383);
+        let mut h = Harness::with(project);
+        let profile = Profile::parse("name = \"x\"\ndensity = { cc = 74 }").unwrap();
+        h.app.set_profile(0, profile).unwrap();
+        h.session();
+        h.advance(48);
+        assert_eq!(ccs(&h), vec![(1, cc(1, 74, 127))]);
     }
 }
