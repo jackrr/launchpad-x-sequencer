@@ -9,14 +9,19 @@ pub enum Page {
     StepLength,
     Destination,
     Scale,
+    Clear,
 }
 
-const PAGES: [Page; 4] = [
+const PAGES: [Page; 5] = [
     Page::Length,
     Page::StepLength,
     Page::Destination,
     Page::Scale,
+    Page::Clear,
 ];
+
+/// Palette red, for every pad on the clear page.
+const CLEAR_HUE: u8 = 5;
 
 /// Pitch class of each piano pad on the scale page: (row, col, root).
 const PIANO: [(u8, u8, u8); 12] = [
@@ -69,8 +74,18 @@ impl Settings {
         }
     }
 
-    /// Applies the pad's setting to `track`, given `ports` instrument ports.
-    pub fn press(&self, track: &mut Track, pad: Pad, ports: usize) {
+    /// Applies the pad's setting to `track`, given `ports` instrument ports. On the clear
+    /// page only a Shift press acts, clearing the track; elsewhere Shift does nothing.
+    pub fn press(&self, track: &mut Track, pad: Pad, ports: usize, shift: bool) {
+        if self.page == Page::Clear {
+            if shift {
+                track.clear();
+            }
+            return;
+        }
+        if shift {
+            return;
+        }
         match self.setting(pad, ports) {
             Some(Setting::Length(n)) => track.length = n,
             Some(Setting::StepLength(l)) => track.step_length = l,
@@ -99,6 +114,7 @@ impl Settings {
                     .find(|(row, col, _)| (*row, *col) == (pad.row(), pad.col()))
                     .map(|(.., root)| Setting::Root(*root))
             }),
+            Page::Clear => None,
         }
     }
 
@@ -140,6 +156,9 @@ impl Settings {
     }
 
     fn colour(&self, track: &Track, hue: u8, pad: Pad, ports: usize) -> LedColour {
+        if self.page == Page::Clear {
+            return dim(CLEAR_HUE);
+        }
         match self.setting(pad, ports) {
             Some(s) if Self::is_current(track, s) => by_velocity(hue, 127),
             Some(Setting::Length(n)) if n > track.length => OFF,
@@ -158,6 +177,7 @@ fn reading_index(pad: Pad) -> usize {
 mod tests {
     use super::*;
     use crate::edit_view::HUES;
+    use crate::model::{Note, Step};
 
     const HUE: u8 = HUES[2];
 
@@ -182,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn left_and_right_step_through_the_four_pages_lit_toward_one_that_exists() {
+    fn left_and_right_step_through_the_five_pages_lit_toward_one_that_exists() {
         let mut settings = Settings::default();
         let track = Track::new(0);
         let arrows = |s: &Settings| {
@@ -199,22 +219,78 @@ mod tests {
         assert_eq!(arrows(&settings), [ARROW, ARROW, OFF, OFF]);
         settings.arrow(Button::Right);
         settings.arrow(Button::Right);
+        assert_eq!(settings.page(), Page::Scale);
+        assert_eq!(arrows(&settings), [ARROW, ARROW, OFF, OFF]);
         settings.arrow(Button::Right);
-        assert_eq!(settings.page(), Page::Scale);
+        assert_eq!(settings.page(), Page::Clear);
         assert_eq!(arrows(&settings), [ARROW, OFF, OFF, OFF]);
+        settings.arrow(Button::Right);
         settings.arrow(Button::Up);
-        assert_eq!(settings.page(), Page::Scale);
+        assert_eq!(settings.page(), Page::Clear);
+    }
+
+    fn filled() -> Track {
+        let mut track = Track::new(3);
+        track.port = 1;
+        track.length = 5;
+        track.step_length = StepLength::Quarter;
+        track.scale = Scale::Dorian;
+        track.root = 4;
+        track.patterns[0].steps[0] = Step::with(vec![Note::new(64, 90)]);
+        track.patterns[7].steps[2] = Step::with(vec![Note::new(67, 90)]);
+        track.pattern = 2;
+        track.queued = Some(5);
+        track.last_entered = vec![Note::new(72, 50)];
+        track.muted = true;
+        track.base[0] = Some(10);
+        track.probability = 40;
+        track
+    }
+
+    #[test]
+    fn clear_page_shift_press_resets_the_track_keeping_destination_mute_and_patterns_playing() {
+        let settings = on(Page::Clear);
+        let mut track = filled();
+        settings.press(&mut track, pad(4, 5), 2, true);
+        let mut expected = Track::new(3);
+        expected.port = 1;
+        expected.pattern = 2;
+        expected.queued = Some(5);
+        expected.muted = true;
+        assert_eq!(track, expected);
+    }
+
+    #[test]
+    fn clear_page_plain_press_does_nothing_and_every_pad_is_dim_red() {
+        let settings = on(Page::Clear);
+        let mut track = filled();
+        settings.press(&mut track, pad(8, 1), 2, false);
+        assert_eq!(track, filled());
+        let leds = settings.leds(&track, HUE, 2);
+        for row in 1..=8 {
+            for col in 1..=8 {
+                assert_eq!(pad_colour(&leds, row, col), dim(CLEAR_HUE));
+            }
+        }
+    }
+
+    #[test]
+    fn shift_press_on_other_pages_does_nothing() {
+        let settings = on(Page::Length);
+        let mut track = Track::new(0);
+        settings.press(&mut track, pad(8, 2), 1, true);
+        assert_eq!(track.length, 16);
     }
 
     #[test]
     fn length_page_tapping_pad_n_sets_n_steps_from_the_top_left() {
         let settings = on(Page::Length);
         let mut track = Track::new(0);
-        settings.press(&mut track, pad(8, 1), 1);
+        settings.press(&mut track, pad(8, 1), 1, false);
         assert_eq!(track.length, 1);
-        settings.press(&mut track, pad(7, 3), 1);
+        settings.press(&mut track, pad(7, 3), 1, false);
         assert_eq!(track.length, 11);
-        settings.press(&mut track, pad(1, 8), 1);
+        settings.press(&mut track, pad(1, 8), 1, false);
         assert_eq!(track.length, 64);
     }
 
@@ -235,17 +311,17 @@ mod tests {
     fn step_length_page_is_the_top_row_shortest_to_longest() {
         let settings = on(Page::StepLength);
         let mut track = Track::new(0);
-        settings.press(&mut track, pad(8, 1), 1);
+        settings.press(&mut track, pad(8, 1), 1, false);
         assert_eq!(track.step_length, StepLength::ThirtySecondTriplet);
-        settings.press(&mut track, pad(8, 8), 1);
+        settings.press(&mut track, pad(8, 8), 1, false);
         assert_eq!(track.step_length, StepLength::Quarter);
-        settings.press(&mut track, pad(7, 1), 1);
+        settings.press(&mut track, pad(7, 1), 1, false);
         assert_eq!(
             track.step_length,
             StepLength::Quarter,
             "other rows do nothing"
         );
-        settings.press(&mut track, pad(8, 5), 1);
+        settings.press(&mut track, pad(8, 5), 1, false);
         assert_eq!(track.step_length, StepLength::EighthTriplet);
         let leds = settings.leds(&track, HUE, 1);
         assert_eq!(pad_colour(&leds, 8, 5), bright());
@@ -257,15 +333,15 @@ mod tests {
     fn destination_page_has_16_channels_on_top_and_configured_ports_on_the_bottom_row() {
         let settings = on(Page::Destination);
         let mut track = Track::new(0);
-        settings.press(&mut track, pad(7, 8), 3);
+        settings.press(&mut track, pad(7, 8), 3, false);
         assert_eq!(track.channel, 15);
-        settings.press(&mut track, pad(8, 2), 3);
+        settings.press(&mut track, pad(8, 2), 3, false);
         assert_eq!(track.channel, 1);
-        settings.press(&mut track, pad(1, 3), 3);
+        settings.press(&mut track, pad(1, 3), 3, false);
         assert_eq!(track.port, 2);
-        settings.press(&mut track, pad(1, 4), 3);
+        settings.press(&mut track, pad(1, 4), 3, false);
         assert_eq!(track.port, 2, "no 4th port");
-        settings.press(&mut track, pad(6, 1), 3);
+        settings.press(&mut track, pad(6, 1), 3, false);
         assert_eq!((track.channel, track.port), (1, 2));
         let leds = settings.leds(&track, HUE, 3);
         assert_eq!(pad_colour(&leds, 8, 2), bright());
@@ -280,18 +356,18 @@ mod tests {
     fn scale_page_has_14_scales_on_top_and_a_piano_root_on_the_bottom() {
         let settings = on(Page::Scale);
         let mut track = Track::new(0);
-        settings.press(&mut track, pad(8, 3), 1);
+        settings.press(&mut track, pad(8, 3), 1, false);
         assert_eq!(track.scale, Scale::Dorian);
-        settings.press(&mut track, pad(7, 6), 1);
+        settings.press(&mut track, pad(7, 6), 1, false);
         assert_eq!(track.scale, Scale::Chromatic);
-        settings.press(&mut track, pad(7, 7), 1);
+        settings.press(&mut track, pad(7, 7), 1, false);
         assert_eq!(track.scale, Scale::Chromatic, "no 15th scale");
         for (row, col, root) in [(1, 1, 0), (2, 2, 1), (1, 3, 4), (2, 5, 6), (1, 7, 11)] {
-            settings.press(&mut track, pad(row, col), 1);
+            settings.press(&mut track, pad(row, col), 1, false);
             assert_eq!(track.root, root, "({row}, {col})");
         }
-        settings.press(&mut track, pad(2, 4), 1);
-        settings.press(&mut track, pad(1, 8), 1);
+        settings.press(&mut track, pad(2, 4), 1, false);
+        settings.press(&mut track, pad(1, 8), 1, false);
         assert_eq!(track.root, 11, "gaps in the piano do nothing");
         let leds = settings.leds(&track, HUE, 1);
         assert_eq!(pad_colour(&leds, 7, 6), bright());

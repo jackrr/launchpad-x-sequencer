@@ -50,8 +50,9 @@ One pass through the whole design, to catch anything that is correct in isolatio
 - [ ] ← / → paging at length > 32; ↑ / ↓ octave, arrows dim out at the limits.
 - [ ] Tracks: right column selects; Shift + tap mutes; muted button faint grey; track button white while sounding.
 - [ ] Pattern view (Note): tap queues for the next bar while playing, switches at once while stopped; tapping the playing pattern cancels a queue; Stop applies queued patterns.
-- [ ] Copy (Shift + hold source, tap targets) and clear (Shift + tap) for steps, patterns and tracks.
+- [ ] Copy (Shift + hold source, tap targets) for steps, patterns and tracks; clear (Shift + tap) for steps and patterns.
 - [ ] Track settings (Shift + Custom): length, step length, destination, scale/root; changes while playing apply at once.
+- [ ] Clear page (5th settings page, all pads dim red): Shift + tap any pad resets the track, keeping channel, port, mute and playing pattern; a plain tap does nothing.
 - [ ] Parameter page (Custom): base values with no step held; locks with one or several steps held; hold step + key + Custom edits one note; ↑ / ↓ fine nudge, Shift coarse; bottom pad clears a lock.
 - [ ] Global page (Shift + Session): tap tempo, ↑ / ↓ BPM, digits readable, swing fader audibly swings.
 
@@ -98,8 +99,4 @@ Needs the USB-MIDI cable: plug marked OUT into the GR-1's MIDI IN. Config: one `
 | `main.rs` | 0% | CLI wiring and terminal loop; covered by section 1 above. |
 | `midir_port.rs` | 24% | Real ALSA ports; covered by the ignored tests and section 2. |
 
-Every point in the Linear issues and their grilled decisions maps to at least one named test, apart from the gap below.
-
-### Spec gap
-
-- **Clearing a track.** JAC-100 says "clearing a track lives in track settings", but JAC-101's four settings pages don't include it and nothing implements it. Today a track can only be emptied by clearing its patterns one by one, or by copying an empty track onto it.
+Every point in the Linear issues and their grilled decisions maps to at least one named test.

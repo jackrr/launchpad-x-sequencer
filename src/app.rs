@@ -517,9 +517,9 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
                 return Ok(());
             }
             Screen::Settings => {
-                if !self.shift {
-                    self.settings.press(track, pad, self.outputs.len());
-                }
+                self.settings
+                    .press(track, pad, self.outputs.len(), self.shift);
+                self.view.select(&self.project.tracks[self.selected]);
                 return Ok(());
             }
             Screen::Params => {
@@ -1924,6 +1924,37 @@ mod tests {
         tap(&mut h, pad(8, 2));
         shift_up(&mut h);
         assert_eq!(h.app.project().tracks[0].length, 8);
+    }
+
+    #[test]
+    fn shift_tap_on_the_clear_page_clears_the_selected_track_only_and_stays() {
+        let mut h = Harness::new();
+        h.session();
+        h.advance(1);
+        open_settings(&mut h);
+        for _ in 0..4 {
+            h.tap_button(Button::Right);
+        }
+        assert_eq!(h.app.settings().page(), Page::Clear);
+        tap(&mut h, pad(5, 5));
+        assert_eq!(h.app.project().tracks[0], Project::demo().tracks[0]);
+        shift_down(&mut h);
+        tap(&mut h, pad(5, 5));
+        shift_up(&mut h);
+        let tracks = &h.app.project().tracks;
+        let mut cleared = Track::new(tracks[0].channel);
+        cleared.port = tracks[0].port;
+        assert_eq!(tracks[0], cleared);
+        assert_eq!(tracks[1], Project::demo().tracks[1]);
+        assert_eq!(h.app.screen(), Screen::Settings);
+        assert_eq!(h.app.settings().page(), Page::Clear);
+        let channel = 0x90 | tracks[0].channel;
+        h.instrument.clear();
+        h.advance(PPQN * 2);
+        assert!(
+            ons(&h).iter().all(|(_, m)| m[0] != channel),
+            "track 1 silent"
+        );
     }
 
     #[test]

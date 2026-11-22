@@ -308,6 +308,11 @@ impl Track {
         };
     }
 
+    /// Resets to a new track, as if an empty track were copied onto it.
+    pub fn clear(&mut self) {
+        self.copy_from(&Track::new(self.channel));
+    }
+
     /// Any step up to the track length holds notes, active or not.
     pub fn has_notes(&self, pattern: usize) -> bool {
         self.patterns[pattern].steps[..self.length]
