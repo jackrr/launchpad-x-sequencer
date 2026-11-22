@@ -1,9 +1,16 @@
 use std::time::{Duration, Instant};
 
-/// One tick is 1/`PPQN` of a beat, matching MIDI clock.
+/// One tick is 1/`PPQN` of a beat.
 pub type Tick = u64;
 
-pub const PPQN: Tick = 24;
+pub const PPQN: Tick = 96;
+/// MIDI clock is 24 per beat, sent on ticks 1, 5, 9…
+pub const TICKS_PER_CLOCK: Tick = PPQN / 24;
+
+/// How long one tick lasts at `bpm`.
+pub fn tick_duration(bpm: f64) -> Duration {
+    Duration::from_nanos((60e9 / (bpm * PPQN as f64)).round() as u64)
+}
 
 /// Anything driven by the clock; called once per tick, in order.
 pub trait Ticked {
@@ -19,9 +26,13 @@ impl<F: FnMut(Tick)> Ticked for F {
 /// How long before a deadline `sleep_until` stops sleeping and starts spinning.
 const SPIN: Duration = Duration::from_millis(1);
 
-/// A wall-clock tick source. Tick `n` is due `n` tick periods after start, so it never drifts.
+/// A wall-clock tick source. Each tick is due a whole number of tick periods after the last
+/// tempo change, so it never drifts.
 pub struct RealClock {
-    start: Instant,
+    /// When tick `anchor_tick` was due.
+    anchor: Instant,
+    anchor_tick: Tick,
+    bpm: f64,
     nanos_per_tick: f64,
     now: Tick,
 }
@@ -33,10 +44,24 @@ impl RealClock {
 
     pub fn starting_at(start: Instant, bpm: f64) -> Self {
         RealClock {
-            start,
+            anchor: start,
+            anchor_tick: 0,
+            bpm,
             nanos_per_tick: 60e9 / (bpm * PPQN as f64),
             now: 0,
         }
+    }
+
+    pub fn bpm(&self) -> f64 {
+        self.bpm
+    }
+
+    /// Ticks after the last one delivered come at the new tempo.
+    pub fn set_bpm(&mut self, bpm: f64) {
+        self.anchor = self.deadline(self.now);
+        self.anchor_tick = self.now;
+        self.bpm = bpm;
+        self.nanos_per_tick = 60e9 / (bpm * PPQN as f64);
     }
 
     /// The last tick delivered; 0 before the first.
@@ -44,8 +69,10 @@ impl RealClock {
         self.now
     }
 
+    /// For ticks from the last one delivered on.
     pub fn deadline(&self, tick: Tick) -> Instant {
-        self.start + Duration::from_nanos((tick as f64 * self.nanos_per_tick).round() as u64)
+        let ticks = (tick - self.anchor_tick) as f64;
+        self.anchor + Duration::from_nanos((ticks * self.nanos_per_tick).round() as u64)
     }
 
     pub fn next_deadline(&self) -> Instant {
@@ -79,14 +106,33 @@ mod tests {
     const MS: Duration = Duration::from_millis(1);
 
     #[test]
-    fn ticks_are_due_every_24th_of_a_beat() {
+    fn ticks_are_due_every_96th_of_a_beat() {
         let start = Instant::now();
         let clock = RealClock::starting_at(start, 120.0);
         assert_eq!(clock.deadline(0), start);
-        assert_eq!(clock.deadline(1) - start, Duration::from_nanos(20_833_333));
-        assert_eq!(clock.deadline(24) - start, 500 * MS);
-        assert_eq!(clock.deadline(24 * 7200) - start, Duration::from_secs(3600));
+        assert_eq!(clock.deadline(1) - start, Duration::from_nanos(5_208_333));
+        assert_eq!(clock.deadline(96) - start, 500 * MS);
+        assert_eq!(clock.deadline(96 * 7200) - start, Duration::from_secs(3600));
         assert_eq!(clock.next_deadline(), clock.deadline(1));
+        assert_eq!(tick_duration(120.0), Duration::from_nanos(5_208_333));
+    }
+
+    #[test]
+    fn a_new_tempo_applies_from_the_last_delivered_tick() {
+        let start = Instant::now();
+        let mut clock = RealClock::starting_at(start, 120.0);
+        clock.deliver_due(start + 500 * MS, &mut |_| {});
+        assert_eq!(clock.now(), 96);
+        clock.set_bpm(60.0);
+        assert_eq!(clock.bpm(), 60.0);
+        assert_eq!(clock.deadline(96) - start, 500 * MS);
+        assert_eq!(clock.deadline(192) - start, 1500 * MS);
+        clock.set_bpm(120.0);
+        assert_eq!(
+            clock.deadline(192) - start,
+            1000 * MS,
+            "nothing delivered since"
+        );
     }
 
     #[test]
@@ -94,11 +140,11 @@ mod tests {
         let start = Instant::now();
         let mut clock = RealClock::starting_at(start, 120.0);
         let mut seen = Vec::new();
-        clock.deliver_due(start + 20 * MS, &mut |t| seen.push(t));
+        clock.deliver_due(start + 5 * MS, &mut |t| seen.push(t));
         assert!(seen.is_empty());
-        clock.deliver_due(start + 63 * MS, &mut |t| seen.push(t));
+        clock.deliver_due(start + 16 * MS, &mut |t| seen.push(t));
         assert_eq!(seen, vec![1, 2, 3]);
-        clock.deliver_due(start + 63 * MS, &mut |t| seen.push(t));
+        clock.deliver_due(start + 16 * MS, &mut |t| seen.push(t));
         assert_eq!(seen, vec![1, 2, 3]);
         assert_eq!(clock.now(), 3);
         assert_eq!(clock.next_deadline(), clock.deadline(4));

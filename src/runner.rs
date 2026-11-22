@@ -19,16 +19,20 @@ pub struct Runner {
 }
 
 impl Runner {
-    pub fn spawn<A: App + Send + 'static>(mut app: A, bpm: f64) -> Runner {
+    /// Ticks follow the app's tempo, changes included.
+    pub fn spawn<A: App + Send + 'static>(mut app: A) -> Runner {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, errors) = mpsc::channel();
         let thread = {
             let stop = Arc::clone(&stop);
             std::thread::spawn(move || {
                 let mut report = Reporter::new(tx);
-                let mut clock = RealClock::new(bpm);
+                let mut clock = RealClock::new(app.bpm());
                 while !stop.load(Ordering::Relaxed) {
                     report.result(app.poll());
+                    if app.bpm() != clock.bpm() {
+                        clock.set_bpm(app.bpm());
+                    }
                     clock.deliver_due(Instant::now(), &mut |t| report.result(app.tick(t)));
                     let deadline = clock.next_deadline();
                     if deadline <= Instant::now() + POLL {
@@ -99,6 +103,8 @@ mod tests {
     struct Probe {
         calls: Arc<Mutex<Calls>>,
         fail: bool,
+        /// (from tick, bpm)
+        tempo_change: Option<(Tick, f64)>,
     }
 
     impl App for Probe {
@@ -116,21 +122,31 @@ mod tests {
             }
         }
 
+        fn bpm(&self) -> f64 {
+            let now = self.calls.lock().unwrap().ticks.len() as Tick;
+            match self.tempo_change {
+                Some((from, bpm)) if now >= from => bpm,
+                _ => 150.0,
+            }
+        }
+
         fn shutdown(&mut self) -> Result<(), MidiError> {
             self.calls.lock().unwrap().shutdown = true;
             Ok(())
         }
     }
 
-    fn run(fail: bool, for_: Duration) -> (Calls, Vec<MidiError>) {
+    fn run(
+        fail: bool,
+        tempo_change: Option<(Tick, f64)>,
+        for_: Duration,
+    ) -> (Calls, Vec<MidiError>) {
         let calls = Arc::new(Mutex::new(Calls::default()));
-        let runner = Runner::spawn(
-            Probe {
-                calls: Arc::clone(&calls),
-                fail,
-            },
-            600.0,
-        );
+        let runner = Runner::spawn(Probe {
+            calls: Arc::clone(&calls),
+            fail,
+            tempo_change,
+        });
         std::thread::sleep(for_);
         let mut errors = runner.errors();
         errors.extend(runner.stop());
@@ -140,7 +156,7 @@ mod tests {
 
     #[test]
     fn ticks_arrive_in_order_with_polls_between_and_shutdown_on_stop() {
-        let (calls, errors) = run(false, Duration::from_millis(100));
+        let (calls, errors) = run(false, None, Duration::from_millis(100));
         let n = calls.ticks.len() as Tick;
         assert!((15..=30).contains(&n), "{n} ticks of ~4.2 ms in 100 ms");
         assert_eq!(calls.ticks, (1..=n).collect::<Vec<_>>());
@@ -150,8 +166,15 @@ mod tests {
     }
 
     #[test]
+    fn ticks_follow_a_tempo_change() {
+        let (calls, _) = run(false, Some((5, 15.0)), Duration::from_millis(100));
+        let n = calls.ticks.len();
+        assert!((5..=8).contains(&n), "{n}: 5 of ~4.2 ms, then ~42 ms each");
+    }
+
+    #[test]
     fn repeated_errors_are_reported_once() {
-        let (calls, errors) = run(true, Duration::from_millis(50));
+        let (calls, errors) = run(true, None, Duration::from_millis(50));
         assert!(calls.ticks.len() > 2);
         assert_eq!(errors, vec![MidiError::Disconnected]);
     }

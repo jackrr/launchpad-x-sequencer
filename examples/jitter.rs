@@ -4,8 +4,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use launchpad_sequencer::app::{BPM, Sequencer};
-use launchpad_sequencer::clock::PPQN;
+use launchpad_sequencer::app::Sequencer;
+use launchpad_sequencer::clock::{PPQN, TICKS_PER_CLOCK};
 use launchpad_sequencer::launchpad::{Button, Input};
 use launchpad_sequencer::midi_port::{MemoryPort, MidiError, MidiPort};
 use launchpad_sequencer::model::Project;
@@ -33,6 +33,7 @@ fn main() {
         .map(|s| s.parse().expect("seconds"))
         .unwrap_or(30);
     let stamps = Arc::new(Mutex::new(Vec::new()));
+    let bpm = Project::demo().bpm;
     let (app_launchpad, mut device) = MemoryPort::pair();
     let app =
         Sequencer::start(app_launchpad, Stamps(Arc::clone(&stamps)), Project::demo()).unwrap();
@@ -42,21 +43,24 @@ fn main() {
 
     // The clock starts a few µs after this, so lateness reads slightly high.
     let spawned = Instant::now();
-    let runner = Runner::spawn(app, BPM);
+    let runner = Runner::spawn(app);
     std::thread::sleep(Duration::from_secs(seconds));
     runner.stop();
 
     let stamps = stamps.lock().unwrap();
-    let period = 60.0 / (BPM * PPQN as f64);
+    let tick = 60.0 / (f64::from(bpm) * PPQN as f64);
     let mut late: Vec<f64> = stamps
         .iter()
         .enumerate()
-        .map(|(i, t)| ((*t - spawned).as_secs_f64() - (i + 1) as f64 * period) * 1e6)
+        .map(|(i, t)| {
+            let due = (1 + i as u64 * TICKS_PER_CLOCK) as f64 * tick;
+            ((*t - spawned).as_secs_f64() - due) * 1e6
+        })
         .collect();
     let mean = late.iter().sum::<f64>() / late.len() as f64;
     late.sort_by(f64::total_cmp);
     let pct = |p: f64| late[((late.len() - 1) as f64 * p) as usize];
-    println!("{} ticks at {BPM} BPM over {seconds} s", late.len());
+    println!("{} clocks at {bpm} BPM over {seconds} s", late.len());
     println!(
         "lateness µs: min {:.0}  mean {mean:.0}  p50 {:.0}  p99 {:.0}  p99.9 {:.0}  max {:.0}",
         late[0],

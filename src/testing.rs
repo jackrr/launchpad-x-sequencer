@@ -279,12 +279,12 @@ mod tests {
     }
 
     #[test]
-    fn a_beat_is_24_ticks() {
+    fn a_beat_is_96_ticks() {
         let mut clock = FakeClock::new();
         let mut count = 0;
         clock.advance_beats(2, &mut |_| count += 1);
-        assert_eq!(count, 48);
-        assert_eq!(clock.now(), 48);
+        assert_eq!(count, 192);
+        assert_eq!(clock.now(), 192);
     }
 
     #[test]

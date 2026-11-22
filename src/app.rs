@@ -1,9 +1,9 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
-use crate::clock::{PPQN, Tick};
-use crate::edit_view::{
-    Area, EditView, HUES, INACTIVE_STEP, by_velocity, dim, held_step, tap_ticks,
-};
+use crate::clock::{PPQN, TICKS_PER_CLOCK, Tick, tick_duration};
+use crate::edit_view::{Area, EditView, HUES, INACTIVE_STEP, TAP, by_velocity, dim, held_step};
+use crate::global::Global;
 use crate::launchpad::{Button, Control, Input, Led, LedColour, Output, Pad};
 use crate::midi_port::{MidiError, MidiPort};
 use crate::model::{Cc, Pattern, Project, TRACKS, Track};
@@ -20,6 +20,9 @@ pub trait App {
     /// Called once per clock tick, in order.
     fn tick(&mut self, now: Tick) -> Result<(), MidiError>;
 
+    /// The tempo ticks should come at.
+    fn bpm(&self) -> f64;
+
     /// Returns the Launchpad to live mode.
     fn shutdown(&mut self) -> Result<(), MidiError>;
 }
@@ -32,7 +35,6 @@ pub const SOUNDING: LedColour = LedColour::Rgb(127, 127, 127);
 pub const MUTED: LedColour = INACTIVE_STEP;
 pub const MUTED_SELECTED: LedColour = LedColour::Rgb(60, 60, 60);
 pub const SHIFT: Button = Button::CaptureMidi;
-pub const BPM: f64 = 120.0;
 pub const NOTE_LIT: LedColour = LedColour::Static(21);
 pub const SETTINGS_LIT: LedColour = LedColour::Static(21);
 pub const PARAMS_LIT: LedColour = LedColour::Static(21);
@@ -50,12 +52,13 @@ pub enum Screen {
     Pattern,
     Settings,
     Params,
+    Global,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Transport {
     Stopped,
-    /// Start goes out on the next tick.
+    /// Start goes out on the next tick that sends MIDI clock.
     Starting,
     Playing {
         started_at: Tick,
@@ -66,13 +69,13 @@ enum Transport {
 #[derive(Debug, Clone, Copy)]
 struct Source<T> {
     item: T,
-    pressed_at: Tick,
+    pressed_at: Duration,
     /// Something else was pressed while it was held, so its release is not a tap.
     used: bool,
 }
 
 impl<T> Source<T> {
-    fn new(item: T, now: Tick) -> Self {
+    fn new(item: T, now: Duration) -> Self {
         Source {
             item,
             pressed_at: now,
@@ -80,8 +83,8 @@ impl<T> Source<T> {
         }
     }
 
-    fn is_tap(&self, now: Tick) -> bool {
-        !self.used && now - self.pressed_at <= tap_ticks()
+    fn is_tap(&self, now: Duration) -> bool {
+        !self.used && now - self.pressed_at <= TAP
     }
 }
 
@@ -98,8 +101,8 @@ fn button_track(button: Button) -> Option<usize> {
 }
 
 /// Sends clock continuously, plays every unmuted track while Session is on, and shows the
-/// selected track in the edit view or settings pages, or every track's patterns in the pattern
-/// view.
+/// selected track in the edit view or settings pages, every track's patterns in the pattern
+/// view, or tempo and swing on the global page.
 pub struct Sequencer<L: MidiPort, I: MidiPort> {
     launchpad: L,
     instrument: I,
@@ -109,12 +112,15 @@ pub struct Sequencer<L: MidiPort, I: MidiPort> {
     position: Option<Tick>,
     /// The latest tick, playing or not.
     now: Tick,
+    /// Time since start, summed tick by tick at the tempo of each.
+    elapsed: Duration,
     view: EditView,
     /// Index of the track in the edit view.
     selected: usize,
     screen: Screen,
     settings: Settings,
     params: ParamPage,
+    global: Global,
     shift: bool,
     /// (pad, (track, pattern))
     held_pattern: Option<(Pad, Source<(usize, usize)>)>,
@@ -139,11 +145,13 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
             transport: Transport::Stopped,
             position: None,
             now: 0,
+            elapsed: Duration::ZERO,
             view: EditView::default(),
             selected: 0,
             screen: Screen::Edit,
             settings: Settings::default(),
             params: ParamPage::default(),
+            global: Global::default(),
             shift: false,
             held_pattern: None,
             held_track: None,
@@ -231,6 +239,10 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
                 let track = self.track();
                 self.params.leds(track, &self.profiles[track.port], hue)
             }
+            Screen::Global => {
+                let beat = self.position.unwrap_or(self.now) % PPQN;
+                Global::leds(&self.project, beat)
+            }
         };
         let lit = |on: bool, colour| if on { colour } else { OFF };
         leds.push(Led {
@@ -242,7 +254,7 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
             colour: match self.screen {
                 Screen::Settings => SETTINGS_LIT,
                 Screen::Params => PARAMS_LIT,
-                Screen::Edit | Screen::Pattern => OFF,
+                Screen::Edit | Screen::Pattern | Screen::Global => OFF,
             },
         });
         leds.extend((0..TRACKS).map(|track| Led {
@@ -344,7 +356,7 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
                 self.view.select(&self.project.tracks[track]);
             }
         } else if self.shift {
-            self.held_track = Some(Source::new(track, self.now));
+            self.held_track = Some(Source::new(track, self.elapsed));
         } else {
             if track != self.selected {
                 self.params.open(Target::Base);
@@ -359,7 +371,7 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
         let target = match self.screen {
             Screen::Params => return self.toggle(Screen::Params),
             Screen::Edit => self.view.latch(),
-            Screen::Pattern | Screen::Settings => Target::Base,
+            Screen::Pattern | Screen::Settings | Screen::Global => Target::Base,
         };
         self.params.open(target);
         self.screen = Screen::Params;
@@ -388,7 +400,7 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
             return Ok(());
         };
         self.held_track = None;
-        if !source.is_tap(self.now) {
+        if !source.is_tap(self.elapsed) {
             return Ok(());
         }
         let muted = &mut self.project.tracks[track].muted;
@@ -408,7 +420,7 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
             let copied = self.project.tracks[from_track].patterns[from_pattern].clone();
             self.project.tracks[track].patterns[pattern] = copied;
         } else if self.shift {
-            self.held_pattern = Some((pad, Source::new((track, pattern), self.now)));
+            self.held_pattern = Some((pad, Source::new((track, pattern), self.elapsed)));
         } else {
             self.press_pattern(track, pattern);
         }
@@ -420,7 +432,7 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
             return false;
         };
         self.held_pattern = None;
-        if source.is_tap(self.now) {
+        if source.is_tap(self.elapsed) {
             let (track, pattern) = source.item;
             self.project.tracks[track].patterns[pattern] = Pattern::default();
         }
@@ -458,10 +470,18 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
                 }
                 return Ok(());
             }
+            Screen::Global => {
+                if !self.shift {
+                    self.global.press(&mut self.project, pad, self.elapsed);
+                }
+                return Ok(());
+            }
             Screen::Edit => {}
         }
         match self.view.area(pad) {
-            Area::Step(step) => self.view.press_step(track, pad, step, self.now, self.shift),
+            Area::Step(step) => self
+                .view
+                .press_step(track, pad, step, self.elapsed, self.shift),
             Area::Key => {
                 if let Some(pitch) = self.view.press_key(track, pad, velocity) {
                     self.instrument
@@ -485,7 +505,7 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
         }
         if let Area::Step(_) = self.view.area(pad) {
             let track = &mut self.project.tracks[self.selected];
-            self.view.release_step(track, pad, self.now);
+            self.view.release_step(track, pad, self.elapsed);
         }
         Ok(())
     }
@@ -523,7 +543,7 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
                 continue;
             }
             let Some(step) = track
-                .step_starting(position)
+                .step_starting(position, self.project.swing)
                 .filter(|s| s.active && !s.notes.is_empty())
             else {
                 continue;
@@ -618,7 +638,13 @@ impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
             match input {
                 Some(Input::PadPressed { pad, velocity }) => self.press_pad(pad, velocity)?,
                 Some(Input::PadReleased(pad)) => self.release_pad(pad)?,
-                Some(Input::ButtonPressed(Button::Session)) => self.play_or_stop()?,
+                Some(Input::ButtonPressed(Button::Session)) => {
+                    if self.shift {
+                        self.toggle(Screen::Global);
+                    } else {
+                        self.play_or_stop()?;
+                    }
+                }
                 Some(Input::ButtonPressed(Button::Note)) => self.toggle(Screen::Pattern),
                 Some(Input::ButtonPressed(Button::Custom)) => {
                     if self.shift {
@@ -641,6 +667,11 @@ impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
                                     .nudge(track, &self.profiles[track.port], up, self.shift)
                         {
                             self.send_base(cc)?;
+                        }
+                    }
+                    Screen::Global => {
+                        if matches!(button, Button::Up | Button::Down) {
+                            Global::nudge(&mut self.project, button == Button::Up, self.shift);
                         }
                     }
                     Screen::Pattern => {}
@@ -671,11 +702,14 @@ impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
 
     fn tick(&mut self, now: Tick) -> Result<(), MidiError> {
         self.now = now;
-        if self.transport == Transport::Starting {
-            self.instrument.send(&[START])?;
-            self.transport = Transport::Playing { started_at: now };
+        self.elapsed += tick_duration(self.bpm());
+        if now % TICKS_PER_CLOCK == 1 {
+            if self.transport == Transport::Starting {
+                self.instrument.send(&[START])?;
+                self.transport = Transport::Playing { started_at: now };
+            }
+            self.instrument.send(&[CLOCK])?;
         }
-        self.instrument.send(&[CLOCK])?;
         self.scheduler.release_due(&mut self.instrument, now)?;
         if let Transport::Playing { started_at } = self.transport {
             let position = now - started_at;
@@ -686,6 +720,10 @@ impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
             self.play_steps(now, position)?;
         }
         self.draw()
+    }
+
+    fn bpm(&self) -> f64 {
+        f64::from(self.project.bpm)
     }
 
     fn shutdown(&mut self) -> Result<(), MidiError> {
@@ -700,7 +738,7 @@ impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
 mod tests {
     use super::*;
     use crate::clock::PPQN;
-    use crate::edit_view::{ARROW, PLAYHEAD, PRESSED_KEY, SCALE_KEY, faint, held_step, tap_ticks};
+    use crate::edit_view::{ARROW, PLAYHEAD, PRESSED_KEY, SCALE_KEY, faint, held_step};
     use crate::launchpad::Output;
     use crate::midi_port::MemoryPort;
     use crate::model::{Note, Scale, Step, StepLength};
@@ -709,6 +747,8 @@ mod tests {
 
     const SESSION: Control = Control::Button(Button::Session);
     const HUE: u8 = HUES[0];
+    /// `TAP` at 120 BPM.
+    const TAP_TICKS: Tick = 48;
 
     /// The demo with only track 1's arpeggio.
     fn arpeggio_project() -> Project {
@@ -766,29 +806,38 @@ mod tests {
     }
 
     #[test]
-    fn clock_is_sent_every_tick_while_stopped() {
+    fn clock_is_sent_every_4th_tick_while_stopped() {
         let mut h = arpeggio();
         h.advance(PPQN);
         let sent = h.instrument.sent();
         assert_eq!(sent.len(), 24);
         assert!(sent.iter().all(|(_, m)| m == &[CLOCK]));
+        assert_eq!(
+            sent[..3].iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+            [1, 5, 9]
+        );
         assert_eq!(h.app.position(), None);
     }
 
     #[test]
-    fn play_sends_start_on_the_next_tick_before_its_clock_and_step_1() {
+    fn play_sends_start_on_the_next_clock_tick_before_its_clock_and_step_1() {
         let mut h = arpeggio();
-        h.advance(5);
+        h.advance(6);
         h.instrument.clear();
         h.session();
         assert!(h.instrument.sent().is_empty(), "nothing until the tick");
+        h.advance(2);
+        assert!(
+            h.instrument.sent().is_empty(),
+            "nor on ticks between clocks"
+        );
         h.advance(1);
         assert_eq!(
             h.instrument.sent(),
             vec![
-                (6, vec![START]),
-                (6, vec![CLOCK]),
-                (6, note_on(1, note("C3"), 100))
+                (9, vec![START]),
+                (9, vec![CLOCK]),
+                (9, note_on(1, note("C3"), 100))
             ]
         );
         assert_eq!(h.app.position(), Some(0));
@@ -816,7 +865,7 @@ mod tests {
             ["C3", "E3", "G3", "C4", "G3", "E3", "C3"]
                 .iter()
                 .enumerate()
-                .map(|(i, n)| (1 + 6 * i as Tick, note_on(1, note(n), 100)))
+                .map(|(i, n)| (1 + 24 * i as Tick, note_on(1, note(n), 100)))
                 .collect::<Vec<_>>()
         );
     }
@@ -825,15 +874,15 @@ mod tests {
     fn each_note_lasts_one_step() {
         let mut h = arpeggio();
         h.session();
-        h.advance(13);
+        h.advance(49);
         assert_eq!(
             h.instrument.notes(),
             vec![
                 (1, note_on(1, note("C3"), 100)),
-                (7, note_off(1, note("C3"))),
-                (7, note_on(1, note("E3"), 100)),
-                (13, note_off(1, note("E3"))),
-                (13, note_on(1, note("G3"), 100)),
+                (25, note_off(1, note("C3"))),
+                (25, note_on(1, note("E3"), 100)),
+                (49, note_off(1, note("E3"))),
+                (49, note_on(1, note("G3"), 100)),
             ]
         );
     }
@@ -842,13 +891,13 @@ mod tests {
     fn the_pattern_loops_after_8_steps() {
         let mut h = arpeggio();
         h.session();
-        h.advance(48);
+        h.advance(192);
         h.instrument.clear();
         h.advance(1);
         assert_eq!(h.app.playhead(), Some(0));
         assert_eq!(
             h.instrument.notes(),
-            vec![(49, note_on(1, note("C3"), 100))]
+            vec![(193, note_on(1, note("C3"), 100))]
         );
     }
 
@@ -869,16 +918,16 @@ mod tests {
         ]);
         let mut h = Harness::with(project);
         h.session();
-        h.advance(25);
+        h.advance(97);
         assert_eq!(
             h.instrument.notes(),
             vec![
                 (1, note_on(4, 60, 90)),
                 (1, note_on(4, 64, 50)),
-                (7, note_off(4, 64)),
-                (13, note_off(4, 60)),
-                (25, note_on(4, 60, 90)),
-                (25, note_on(4, 64, 50)),
+                (25, note_off(4, 64)),
+                (49, note_off(4, 60)),
+                (97, note_on(4, 60, 90)),
+                (97, note_on(4, 64, 50)),
             ]
         );
     }
@@ -904,7 +953,7 @@ mod tests {
         expected.push(faint(HUE));
         assert_eq!(step_row(&h), expected, "stopped: no playhead");
         h.session();
-        h.advance(7);
+        h.advance(25);
         h.sim.poll().unwrap();
         expected[1] = PLAYHEAD;
         assert_eq!(step_row(&h), expected);
@@ -948,7 +997,7 @@ mod tests {
         h.session();
         h.advance(30);
         h.session();
-        h.advance(7);
+        h.advance(6);
         h.session();
         h.instrument.clear();
         h.advance(1);
@@ -956,9 +1005,9 @@ mod tests {
         assert_eq!(
             h.instrument.sent(),
             vec![
-                (38, vec![START]),
-                (38, vec![CLOCK]),
-                (38, note_on(1, 60, 100))
+                (37, vec![START]),
+                (37, vec![CLOCK]),
+                (37, note_on(1, 60, 100))
             ]
         );
     }
@@ -1079,7 +1128,7 @@ mod tests {
         assert_eq!(led(&h, 1, 3), by_velocity(HUE, 100), "E3");
         assert_eq!(led(&h, 1, 1), dim(HUE), "C3 is a root, not in the step");
         assert!(h.instrument.sent().is_empty());
-        h.advance(tap_ticks() + 1);
+        h.advance(TAP_TICKS + 1);
         h.release(pad(8, 2));
         assert_eq!(led(&h, 8, 2), by_velocity(HUE, 100));
         assert_eq!(led(&h, 1, 3), SCALE_KEY);
@@ -1123,7 +1172,7 @@ mod tests {
     fn a_slow_release_is_a_hold() {
         let mut h = arpeggio();
         h.press(pad(8, 1));
-        h.advance(tap_ticks() + 1);
+        h.advance(TAP_TICKS + 1);
         h.release(pad(8, 1));
         assert_eq!(led(&h, 8, 1), by_velocity(HUE, 100));
     }
@@ -1169,18 +1218,18 @@ mod tests {
         tap(&mut h, pad(8, 3));
         h.release(pad(8, 1));
         h.session();
-        h.advance(19);
+        h.advance(73);
         assert_eq!(
             h.instrument.notes()[..2],
             [
                 (1, note_on(1, note("C3"), 100)),
-                (7, note_on(1, note("E3"), 100))
+                (25, note_on(1, note("E3"), 100))
             ]
         );
         assert!(
             h.instrument
                 .notes()
-                .contains(&(19, note_off(1, note("C3"))))
+                .contains(&(73, note_off(1, note("C3"))))
         );
     }
 
@@ -1188,11 +1237,11 @@ mod tests {
     fn the_keyboard_lights_the_playing_step_in_white() {
         let mut h = arpeggio();
         h.session();
-        h.advance(7);
+        h.advance(25);
         h.sim.poll().unwrap();
         assert_eq!(led(&h, 1, 3), by_velocity(3, 100), "step 2 plays E3");
         assert_eq!(led(&h, 1, 5), SCALE_KEY);
-        h.advance(6);
+        h.advance(24);
         h.sim.poll().unwrap();
         assert_eq!(led(&h, 1, 5), by_velocity(3, 100), "step 3 plays G3");
         assert_eq!(led(&h, 1, 3), SCALE_KEY);
@@ -1213,7 +1262,7 @@ mod tests {
         assert!(led_messages(&mut device).is_empty());
         app.play_or_stop().unwrap();
         led_messages(&mut device);
-        app.tick(2).unwrap();
+        app.tick(5).unwrap();
         let mut changed: Vec<_> = led_messages(&mut device)
             .concat()
             .into_iter()
@@ -1240,7 +1289,7 @@ mod tests {
         let expected: Vec<_> = ["C2", "C2", "G2", "C2", "E2", "G2", "C2"]
             .iter()
             .enumerate()
-            .map(|(i, n)| (1 + 12 * i as Tick, note_on(2, note(n), 90)))
+            .map(|(i, n)| (1 + 48 * i as Tick, note_on(2, note(n), 90)))
             .collect();
         assert_eq!(bass, expected, "6 eighths then wraps");
         assert_eq!(
@@ -1278,7 +1327,7 @@ mod tests {
     fn the_playhead_follows_the_selected_track() {
         let mut h = Harness::new();
         h.session();
-        h.advance(13);
+        h.advance(49);
         assert_eq!(h.app.playhead(), Some(2));
         h.tap_button(Button::Scene(7));
         assert_eq!(h.app.playhead(), Some(1));
@@ -1323,7 +1372,7 @@ mod tests {
         assert_eq!(track_led(&h, 0), SOUNDING);
         assert_eq!(track_led(&h, 1), SOUNDING);
         assert_eq!(track_led(&h, 2), dim(HUES[2]));
-        h.advance(42);
+        h.advance(168);
         h.sim.poll().unwrap();
         assert_eq!(track_led(&h, 0), by_velocity(HUES[0], 127), "step 8 rests");
         h.tap_button(Button::Scene(7));
@@ -1459,7 +1508,7 @@ mod tests {
     fn tapping_a_pattern_while_playing_queues_it_flashing_until_the_next_bar() {
         let mut h = Harness::with(with_pattern_2(arpeggio_project()));
         h.session();
-        h.advance(10);
+        h.advance(37);
         h.tap_button(Button::Note);
         tap(&mut h, pad(8, 2));
         assert_eq!(led(&h, 8, 2), queued(HUE));
@@ -1472,10 +1521,10 @@ mod tests {
         );
         assert_eq!(led(&h, 8, 3), faint(HUE));
         h.instrument.clear();
-        h.advance(BAR - 10);
+        h.advance(BAR - 37);
         assert_eq!(
             ons(&h).last(),
-            Some(&(85, note_on(1, note("C3"), 100))),
+            Some(&(337, note_on(1, note("C3"), 100))),
             "old pattern's step 7, then step 8 rests up to the bar"
         );
         h.instrument.clear();
@@ -1665,10 +1714,10 @@ mod tests {
         h.tap_button(Button::Note);
         shift_down(&mut h);
         h.press(pad(8, 1));
-        h.advance(tap_ticks() + 1);
+        h.advance(TAP_TICKS + 1);
         h.release(pad(8, 1));
         press_button(&mut h, Button::Scene(7));
-        h.advance(tap_ticks() + 1);
+        h.advance(TAP_TICKS + 1);
         release_button(&mut h, Button::Scene(7));
         shift_up(&mut h);
         assert_eq!(h.app.project().tracks[0], Project::demo().tracks[0]);
@@ -1810,13 +1859,13 @@ mod tests {
     fn a_shorter_length_while_playing_applies_now_from_the_play_position() {
         let mut h = arpeggio();
         h.session();
-        h.advance(13);
+        h.advance(49);
         open_settings(&mut h);
         tap(&mut h, pad(8, 2));
-        assert_eq!(h.app.playhead(), Some(0), "position 12 in 2 steps");
+        assert_eq!(h.app.playhead(), Some(0), "position 48 in 2 steps");
         assert_eq!(led(&h, 8, 2), by_velocity(HUE, 127));
         h.instrument.clear();
-        h.advance(24);
+        h.advance(96);
         let pitches: Vec<_> = ons(&h).into_iter().map(|(_, m)| m[1]).collect();
         assert_eq!(pitches, ["E3", "C3", "E3", "C3"].map(note).to_vec());
     }
@@ -1831,12 +1880,12 @@ mod tests {
         tap(&mut h, pad(8, 6));
         assert_eq!(h.app.project().tracks[0].step_length, StepLength::Eighth);
         h.instrument.clear();
-        h.advance(24);
+        h.advance(96);
         assert_eq!(
             ons(&h),
             vec![
-                (13, note_on(1, note("E3"), 100)),
-                (25, note_on(1, note("G3"), 100))
+                (49, note_on(1, note("E3"), 100)),
+                (97, note_on(1, note("G3"), 100))
             ]
         );
     }
@@ -1855,12 +1904,12 @@ mod tests {
         assert_eq!(led(&h, 1, 1), by_velocity(HUE, 127), "port 1");
         assert_eq!(led(&h, 1, 2), OFF, "only one port");
         h.instrument.clear();
-        h.advance(4);
+        h.advance(22);
         assert_eq!(
             h.instrument.notes(),
             vec![
-                (7, note_off(1, note("C3"))),
-                (7, note_on(3, note("E3"), 100))
+                (25, note_off(1, note("C3"))),
+                (25, note_on(3, note("E3"), 100))
             ]
         );
     }
@@ -2027,7 +2076,7 @@ mod tests {
         h.tap_button(Button::Custom);
         h.instrument.clear();
         h.session();
-        h.advance(19);
+        h.advance(73);
         let sent: Vec<Sent> = h
             .instrument
             .sent_without_clock()
@@ -2038,11 +2087,11 @@ mod tests {
             sent,
             vec![
                 (1, note_on(1, note("C3"), 100)),
-                (7, nrpn(1, 2, 16383)),
-                (7, note_on(1, note("E3"), 100)),
-                (13, nrpn(1, 2, 7021)),
-                (13, note_on(1, note("G3"), 100)),
-                (19, note_on(1, note("C4"), 100)),
+                (25, nrpn(1, 2, 16383)),
+                (25, note_on(1, note("E3"), 100)),
+                (49, nrpn(1, 2, 7021)),
+                (49, note_on(1, note("G3"), 100)),
+                (73, note_on(1, note("C4"), 100)),
             ],
             "7021 was already sent; unchanged values are not resent"
         );
@@ -2054,12 +2103,12 @@ mod tests {
         h.tap_button(Button::Custom);
         h.press(pad(4, 3));
         h.session();
-        h.advance(2);
+        h.advance(4);
         h.session();
         h.instrument.clear();
         h.session();
         h.advance(1);
-        assert_eq!(ccs(&h), vec![(3, nrpn(1, 2, 7021))]);
+        assert_eq!(ccs(&h), vec![(5, nrpn(1, 2, 7021))]);
     }
 
     #[test]
@@ -2068,10 +2117,10 @@ mod tests {
         open_params_on(&mut h, &[pad(8, 2)]);
         h.press(pad(5, 2));
         h.session();
-        h.advance(48);
+        h.advance(192);
         assert_eq!(
             ccs(&h),
-            vec![(7, nrpn(1, 67, 8192))],
+            vec![(25, nrpn(1, 67, 8192))],
             "sent once, kept through the loop"
         );
     }
@@ -2086,13 +2135,13 @@ mod tests {
         h.tap_button(Button::Custom);
         h.instrument.clear();
         h.session();
-        h.advance(48);
+        h.advance(192);
         assert!(ons(&h).is_empty());
         assert!(ccs(&h).is_empty(), "skipped steps send nothing");
         open_params_on(&mut h, &[pad(8, 3)]);
         h.press(pad(8, 8));
         h.instrument.clear();
-        h.advance(96);
+        h.advance(384);
         assert_eq!(
             ons(&h).into_iter().map(|(_, m)| m[1]).collect::<Vec<_>>(),
             vec![note("G3"), note("G3")]
@@ -2105,8 +2154,8 @@ mod tests {
         open_params_on(&mut h, &[pad(8, 1)]);
         h.press(pad(5, 8));
         h.session();
-        h.advance(48 * 200);
-        let c3s = ons(&h).iter().filter(|(t, _)| (t - 1) % 48 == 0).count();
+        h.advance(192 * 200);
+        let c3s = ons(&h).iter().filter(|(t, _)| (t - 1) % 192 == 0).count();
         assert!((70..=130).contains(&c3s), "{c3s} of 200");
         let others = ons(&h).len() - c3s;
         assert_eq!(others, 200 * 6, "other steps always play");
@@ -2170,7 +2219,7 @@ mod tests {
         h.press(pad(2, 6));
         h.tap_button(Button::Custom);
         h.session();
-        h.advance(55);
+        h.advance(217);
         let mut locks = vec![0xB0];
         locks.extend(nrpn_data(67, 16383));
         locks.extend(nrpn_data(2, 7021));
@@ -2179,11 +2228,11 @@ mod tests {
             .instrument
             .sent_without_clock()
             .into_iter()
-            .filter(|(t, m)| (*t == 7 && m[0] != 0x80) || m[0] == 0xB0)
+            .filter(|(t, m)| (*t == 25 && m[0] != 0x80) || m[0] == 0xB0)
             .collect();
         assert_eq!(
             sent,
-            vec![(7, locks), (7, note_on(1, note("E3"), 100))],
+            vec![(25, locks), (25, note_on(1, note("E3"), 100))],
             "tune, position, density, spray; nothing resent on the next loop"
         );
     }
@@ -2199,13 +2248,13 @@ mod tests {
         }
         let mut h = Harness::with(project);
         h.session();
-        h.advance(13);
+        h.advance(49);
         let mut first = vec![0xB0];
         first.extend(nrpn_data(2, 130));
         first.extend([3, 1]);
         assert_eq!(
             ccs(&h),
-            vec![(1, first), (7, nrpn(1, 2, 200)), (13, cc(1, 3, 2))]
+            vec![(1, first), (25, nrpn(1, 2, 200)), (49, cc(1, 3, 2))]
         );
     }
 
@@ -2230,5 +2279,130 @@ mod tests {
         h.session();
         h.advance(48);
         assert_eq!(ccs(&h), vec![(1, cc(1, 74, 127))]);
+    }
+
+    fn open_global(h: &mut Harness) {
+        shift_tap(h, Button::Session);
+    }
+
+    #[test]
+    fn shift_session_toggles_the_global_page_without_playing() {
+        let mut h = arpeggio();
+        open_global(&mut h);
+        assert_eq!(h.app.screen(), Screen::Global);
+        assert_eq!(h.sim.led(SESSION), STOPPED);
+        h.advance(PPQN);
+        assert!(h.instrument.sent_without_clock().is_empty());
+        assert_ne!(led(&h, 8, 6), OFF, "120: top of the 0");
+        assert_eq!(led(&h, 7, 7), OFF, "middle of the 0");
+        open_global(&mut h);
+        assert_eq!(h.app.screen(), Screen::Edit);
+        assert_eq!(step_row(&h)[0], by_velocity(HUE, 100));
+    }
+
+    #[test]
+    fn note_and_custom_leave_the_global_page_and_track_buttons_still_select() {
+        let mut h = Harness::new();
+        open_global(&mut h);
+        h.tap_button(Button::Note);
+        assert_eq!(h.app.screen(), Screen::Pattern);
+        open_global(&mut h);
+        h.tap_button(Button::Custom);
+        assert_eq!(h.app.screen(), Screen::Params);
+        assert_eq!(*h.app.params().target(), Target::Base);
+        open_global(&mut h);
+        h.tap_button(Button::Scene(7));
+        assert_eq!((h.app.screen(), h.app.selected()), (Screen::Global, 1));
+        shift_tap(&mut h, Button::Scene(7));
+        assert!(h.app.project().tracks[1].muted);
+    }
+
+    #[test]
+    fn up_and_down_nudge_the_tempo_and_ticks_follow_it() {
+        let mut h = arpeggio();
+        open_global(&mut h);
+        h.tap_button(Button::Up);
+        assert_eq!((h.app.project().bpm, h.app.bpm()), (121, 121.0));
+        shift_down(&mut h);
+        h.tap_button(Button::Down);
+        h.tap_button(Button::Down);
+        shift_up(&mut h);
+        assert_eq!(h.app.project().bpm, 101);
+    }
+
+    #[test]
+    fn tapping_the_tap_pad_sets_the_tempo_from_time_between_taps() {
+        let mut h = arpeggio();
+        open_global(&mut h);
+        tap(&mut h, pad(1, 1));
+        h.advance(PPQN * 2);
+        tap(&mut h, pad(1, 1));
+        assert_eq!(h.app.project().bpm, 60, "2 beats at 120 is 1 s");
+        h.advance(PPQN / 2);
+        tap(&mut h, pad(1, 1));
+        assert_eq!(
+            h.app.project().bpm,
+            80,
+            "then half a beat at 60: mean of 1 s and 0.5 s"
+        );
+    }
+
+    #[test]
+    fn shift_and_a_global_pad_does_nothing() {
+        let mut h = arpeggio();
+        open_global(&mut h);
+        shift_down(&mut h);
+        tap(&mut h, pad(2, 8));
+        shift_up(&mut h);
+        assert_eq!(h.app.project().swing, 50);
+    }
+
+    #[test]
+    fn swing_delays_the_even_numbered_steps_while_playing() {
+        let mut h = arpeggio();
+        open_global(&mut h);
+        tap(&mut h, pad(2, 8));
+        assert_eq!(h.app.project().swing, 75);
+        h.session();
+        h.advance(PPQN);
+        let times: Vec<_> = ons(&h).into_iter().map(|(t, _)| t).collect();
+        assert_eq!(times, vec![1, 37, 49, 85]);
+    }
+
+    #[test]
+    fn the_tap_pad_flashes_on_each_beat_from_play() {
+        let mut h = arpeggio();
+        open_global(&mut h);
+        h.session();
+        h.advance(1);
+        h.sim.poll().unwrap();
+        let bright = led(&h, 1, 1);
+        h.advance(PPQN / 4);
+        h.sim.poll().unwrap();
+        assert_ne!(led(&h, 1, 1), bright);
+        h.advance(PPQN * 3 / 4);
+        h.sim.poll().unwrap();
+        assert_eq!(led(&h, 1, 1), bright, "position 96 is beat 2");
+    }
+
+    #[test]
+    fn a_tap_is_250_ms_whatever_the_tempo() {
+        let mut project = arpeggio_project();
+        project.bpm = 60;
+        let mut h = Harness::with(project);
+        h.press(pad(8, 1));
+        h.advance(25);
+        h.release(pad(8, 1));
+        assert!(
+            h.app.project().tracks[0].edited().steps[0].active,
+            "260 ms holds"
+        );
+        h.press(pad(8, 1));
+        h.advance(23);
+        h.release(pad(8, 1));
+        assert!(
+            !h.app.project().tracks[0].edited().steps[0].active,
+            "240 ms taps"
+        );
     }
 }

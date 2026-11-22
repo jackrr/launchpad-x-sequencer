@@ -2,7 +2,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use launchpad_sequencer::app::{BPM, Sequencer};
+use launchpad_sequencer::app::Sequencer;
 use launchpad_sequencer::midi_port::{MemoryPort, MidiPort};
 use launchpad_sequencer::midir_port::{LAUNCHPAD_PORT, MidirPort};
 use launchpad_sequencer::model::Project;
@@ -59,7 +59,7 @@ fn start<L: MidiPort + Send + 'static>(
     let mut app =
         Sequencer::start(launchpad, app_instrument, Project::demo()).map_err(|e| e.to_string())?;
     app.set_profile(0, profile).map_err(|e| e.to_string())?;
-    Ok((Runner::spawn(app, BPM), Tui::new(sim, instrument)))
+    Ok((Runner::spawn(app), Tui::new(sim, instrument)))
 }
 
 fn run(runner: Runner, mut tui: Tui) -> ExitCode {

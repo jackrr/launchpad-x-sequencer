@@ -1,4 +1,4 @@
-use crate::clock::Tick;
+use crate::clock::{PPQN, Tick};
 
 pub const TRACKS: usize = 8;
 pub const PATTERNS: usize = 8;
@@ -126,15 +126,21 @@ impl StepLength {
 
     pub fn ticks(self) -> Tick {
         match self {
-            StepLength::ThirtySecondTriplet => 2,
-            StepLength::ThirtySecond => 3,
-            StepLength::SixteenthTriplet => 4,
-            StepLength::Sixteenth => 6,
-            StepLength::EighthTriplet => 8,
-            StepLength::Eighth => 12,
-            StepLength::QuarterTriplet => 16,
-            StepLength::Quarter => 24,
+            StepLength::ThirtySecondTriplet => PPQN / 12,
+            StepLength::ThirtySecond => PPQN / 8,
+            StepLength::SixteenthTriplet => PPQN / 6,
+            StepLength::Sixteenth => PPQN / 4,
+            StepLength::EighthTriplet => PPQN / 3,
+            StepLength::Eighth => PPQN / 2,
+            StepLength::QuarterTriplet => PPQN * 2 / 3,
+            StepLength::Quarter => PPQN,
         }
+    }
+
+    /// How late each even-numbered step plays at `swing` percent.
+    pub fn swing_delay(self, swing: u8) -> Tick {
+        let extra = Tick::from(swing.saturating_sub(50));
+        (extra * self.ticks() + 25) / 50
     }
 }
 
@@ -309,24 +315,41 @@ impl Track {
         (position / self.step_length.ticks()) as usize % self.length
     }
 
-    /// The step of the playing pattern starting exactly at `position`, if any.
-    pub fn step_starting(&self, position: Tick) -> Option<&Step> {
-        position
-            .is_multiple_of(self.step_length.ticks())
-            .then(|| &self.patterns[self.pattern].steps[self.playhead(position)])
+    /// The step of the playing pattern starting exactly at `position`, if any, with
+    /// even-numbered steps delayed by `swing` percent.
+    pub fn step_starting(&self, position: Tick, swing: u8) -> Option<&Step> {
+        let index = self.playhead(position);
+        let delay = if index % 2 == 1 {
+            self.step_length.swing_delay(swing)
+        } else {
+            0
+        };
+        (position % self.step_length.ticks() == delay)
+            .then(|| &self.patterns[self.pattern].steps[index])
     }
 }
+
+pub const MIN_BPM: u16 = 40;
+pub const MAX_BPM: u16 = 199;
+pub const MIN_SWING: u8 = 50;
+pub const MAX_SWING: u8 = 75;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Project {
     pub tracks: Vec<Track>,
+    /// `MIN_BPM`–`MAX_BPM`.
+    pub bpm: u16,
+    /// Percent of each pair of steps the first takes, `MIN_SWING`–`MAX_SWING`.
+    pub swing: u8,
 }
 
 impl Default for Project {
-    /// Track n on channel n.
+    /// Track n on channel n, at 120 BPM without swing.
     fn default() -> Self {
         Project {
             tracks: (0..TRACKS as u8).map(Track::new).collect(),
+            bpm: 120,
+            swing: MIN_SWING,
         }
     }
 }
@@ -362,6 +385,7 @@ mod tests {
     #[test]
     fn a_project_has_8_tracks_of_8_patterns_of_64_empty_steps() {
         let project = Project::default();
+        assert_eq!((project.bpm, project.swing), (120, 50));
         assert_eq!(project.tracks.len(), 8);
         for (i, track) in project.tracks.iter().enumerate() {
             assert_eq!(track.channel as usize, i);
@@ -445,24 +469,25 @@ mod tests {
     #[test]
     fn step_lengths_span_1_32_triplet_to_1_4() {
         let ticks: Vec<_> = StepLength::ALL.map(StepLength::ticks).into();
-        assert_eq!(ticks, vec![2, 3, 4, 6, 8, 12, 16, 24]);
+        assert_eq!(ticks, vec![8, 12, 16, 24, 32, 48, 64, 96]);
     }
 
     #[test]
     fn note_length_scales_with_step_length_rounding_to_a_tick() {
         let one_step = Note::new(60, 100);
-        assert_eq!(one_step.ticks(StepLength::Sixteenth), 6);
-        assert_eq!(one_step.ticks(StepLength::Quarter), 24);
-        assert_eq!(one_step.ticks(StepLength::ThirtySecond), 3);
+        assert_eq!(one_step.ticks(StepLength::Sixteenth), 24);
+        assert_eq!(one_step.ticks(StepLength::Quarter), 96);
+        assert_eq!(one_step.ticks(StepLength::ThirtySecond), 12);
         let note = |length| Note {
             pitch: 60,
             velocity: 100,
             length,
         };
-        assert_eq!(note(1).ticks(StepLength::Sixteenth), 1);
-        assert_eq!(note(13).ticks(StepLength::Eighth), 26);
-        assert_eq!(note(5).ticks(StepLength::SixteenthTriplet), 3, "3.33");
-        assert_eq!(note(1).ticks(StepLength::ThirtySecond), 1, "0.5 rounds up");
+        assert_eq!(note(1).ticks(StepLength::Sixteenth), 4);
+        assert_eq!(note(13).ticks(StepLength::Eighth), 104);
+        assert_eq!(note(5).ticks(StepLength::SixteenthTriplet), 13, "13.33");
+        assert_eq!(note(4).ticks(StepLength::ThirtySecondTriplet), 5, "5.33");
+        assert_eq!(note(5).ticks(StepLength::ThirtySecondTriplet), 7, "6.67");
         assert_eq!(note(0).ticks(StepLength::Quarter), 1, "never below 1");
     }
 
@@ -471,22 +496,52 @@ mod tests {
         let mut track = Track::new(0);
         track.length = 8;
         assert_eq!(track.playhead(0), 0);
-        assert_eq!(track.playhead(5), 0);
-        assert_eq!(track.playhead(6), 1);
-        assert_eq!(track.playhead(47), 7);
-        assert_eq!(track.playhead(48), 0);
+        assert_eq!(track.playhead(23), 0);
+        assert_eq!(track.playhead(24), 1);
+        assert_eq!(track.playhead(191), 7);
+        assert_eq!(track.playhead(192), 0);
         track.step_length = StepLength::Eighth;
-        assert_eq!(track.playhead(47), 3);
+        assert_eq!(track.playhead(191), 3);
     }
 
     #[test]
     fn steps_start_only_on_step_boundaries() {
         let project = Project::demo();
         let track = &project.tracks[0];
-        assert_eq!(track.step_starting(0).unwrap().notes[0].pitch, 60);
-        assert!(track.step_starting(1).is_none());
-        assert_eq!(track.step_starting(18).unwrap().notes[0].pitch, 72);
-        assert_eq!(track.step_starting(48).unwrap().notes[0].pitch, 60);
+        assert_eq!(track.step_starting(0, 50).unwrap().notes[0].pitch, 60);
+        assert!(track.step_starting(1, 50).is_none());
+        assert_eq!(track.step_starting(72, 50).unwrap().notes[0].pitch, 72);
+        assert_eq!(track.step_starting(192, 50).unwrap().notes[0].pitch, 60);
+    }
+
+    #[test]
+    fn swing_delay_is_a_share_of_the_step_rounded_to_a_tick() {
+        let delays = [50, 54, 57, 61, 64, 68, 71, 75].map(|s| StepLength::Sixteenth.swing_delay(s));
+        assert_eq!(delays, [0, 2, 3, 5, 7, 9, 10, 12]);
+        assert_eq!(StepLength::Eighth.swing_delay(75), 24);
+        assert_eq!(StepLength::SixteenthTriplet.swing_delay(75), 8);
+        assert_eq!(StepLength::Quarter.swing_delay(50), 0);
+    }
+
+    #[test]
+    fn swing_delays_even_numbered_steps_only() {
+        let project = Project::demo();
+        let track = &project.tracks[0];
+        let starts: Vec<_> = (0..192)
+            .filter(|&p| track.step_starting(p, 75).is_some())
+            .collect();
+        assert_eq!(starts, vec![0, 36, 48, 84, 96, 132, 144, 180]);
+        assert_eq!(track.step_starting(36, 75).unwrap().notes[0].pitch, 64);
+    }
+
+    #[test]
+    fn swing_follows_step_numbers_so_an_odd_length_plays_two_straight_steps_at_the_wrap() {
+        let mut track = Project::demo().tracks[0].clone();
+        track.length = 3;
+        let starts: Vec<_> = (0..144)
+            .filter(|&p| track.step_starting(p, 75).is_some())
+            .collect();
+        assert_eq!(starts, vec![0, 36, 48, 72, 108, 120]);
     }
 
     #[test]
@@ -495,10 +550,10 @@ mod tests {
         track.queue(2);
         assert_eq!((track.pattern, track.edited_index()), (0, 2));
         track.edited_mut().steps[0] = Step::with(vec![Note::new(72, 100)]);
-        assert_eq!(track.step_starting(0).unwrap().notes[0].pitch, 60);
+        assert_eq!(track.step_starting(0, 50).unwrap().notes[0].pitch, 60);
         track.switch_queued();
         assert_eq!((track.pattern, track.queued), (2, None));
-        assert_eq!(track.step_starting(0).unwrap().notes[0].pitch, 72);
+        assert_eq!(track.step_starting(0, 50).unwrap().notes[0].pitch, 72);
     }
 
     #[test]

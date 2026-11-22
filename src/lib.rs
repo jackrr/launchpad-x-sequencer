@@ -1,6 +1,7 @@
 pub mod app;
 pub mod clock;
 pub mod edit_view;
+pub mod global;
 pub mod launchpad;
 pub mod midi_port;
 pub mod midir_port;
