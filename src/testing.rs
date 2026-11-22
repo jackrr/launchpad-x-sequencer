@@ -154,7 +154,8 @@ impl Harness {
         let (app_launchpad, device) = MemoryPort::pair();
         let clock = FakeClock::new();
         let instrument = clock.recording_port();
-        let app = Sequencer::start(app_launchpad, instrument.clone(), project).unwrap();
+        let mut app = Sequencer::start(app_launchpad, instrument.clone(), project).unwrap();
+        app.seed(1);
         let mut harness = Harness {
             sim: Simulator::new(device),
             app,

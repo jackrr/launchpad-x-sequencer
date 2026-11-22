@@ -6,6 +6,7 @@ pub mod midi_port;
 pub mod midir_port;
 pub mod model;
 pub mod palette;
+pub mod params;
 pub mod runner;
 pub mod scheduler;
 pub mod settings;

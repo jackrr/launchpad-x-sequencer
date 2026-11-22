@@ -32,11 +32,53 @@ impl Note {
     }
 }
 
+/// A parameter sent as a CC before a step's notes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Cc {
+    /// In semitones, −12 to +12.
+    Tune,
+    Position,
+    Density,
+    Grain,
+    Spray,
+}
+
+impl Cc {
+    pub const ALL: [Cc; 5] = [Cc::Tune, Cc::Position, Cc::Density, Cc::Grain, Cc::Spray];
+
+    /// The GR-1's CC number.
+    pub fn number(self) -> u8 {
+        match self {
+            Cc::Tune => 67,
+            Cc::Position => 2,
+            Cc::Density => 3,
+            Cc::Grain => 4,
+            Cc::Spray => 5,
+        }
+    }
+
+    /// The CC value for `value`: tune is 64 ± 5.33 per semitone, the rest 0–127 as is.
+    pub fn midi(self, value: i16) -> u8 {
+        let midi = match self {
+            Cc::Tune => 64 + (f64::from(value) * 64.0 / 12.0).round() as i16,
+            _ => value,
+        };
+        midi.clamp(0, 127) as u8
+    }
+}
+
+/// A value per `Cc`, indexed by `Cc as usize`.
+pub type CcValues = [Option<i16>; Cc::ALL.len()];
+
 /// Inactive steps keep their notes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Step {
     pub active: bool,
     pub notes: Vec<Note>,
+    /// Override the track's base values on this step only.
+    pub locks: CcValues,
+    /// Percent; `None` uses the track's.
+    pub probability: Option<u8>,
 }
 
 impl Step {
@@ -44,6 +86,7 @@ impl Step {
         Step {
             active: true,
             notes,
+            ..Step::default()
         }
     }
 }
@@ -187,6 +230,10 @@ pub struct Track {
     pub last_entered: Vec<Note>,
     /// Silences playback only.
     pub muted: bool,
+    /// Unset values are never sent.
+    pub base: CcValues,
+    /// Percent chance each step plays, unless locked.
+    pub probability: u8,
 }
 
 impl Track {
@@ -203,7 +250,18 @@ impl Track {
             queued: None,
             last_entered: vec![Note::new(60, 100)],
             muted: false,
+            base: CcValues::default(),
+            probability: 100,
         }
+    }
+
+    /// The step's lock, or else the base value.
+    pub fn cc_value(&self, step: &Step, cc: Cc) -> Option<i16> {
+        step.locks[cc as usize].or(self.base[cc as usize])
+    }
+
+    pub fn step_probability(&self, step: &Step) -> u8 {
+        step.probability.unwrap_or(self.probability)
     }
 
     /// Index of the queued pattern, or else the playing one.
@@ -481,6 +539,7 @@ mod tests {
         track.patterns[1].steps[3] = Step {
             active: false,
             notes: vec![Note::new(60, 100)],
+            ..Step::default()
         };
         track.patterns[2].steps[16] = Step::with(vec![Note::new(60, 100)]);
         assert!(track.has_notes(1));

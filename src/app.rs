@@ -6,7 +6,8 @@ use crate::edit_view::{
 };
 use crate::launchpad::{Button, Control, Input, Led, LedColour, Output, Pad};
 use crate::midi_port::{MidiError, MidiPort};
-use crate::model::{Pattern, Project, TRACKS, Track};
+use crate::model::{Cc, Pattern, Project, TRACKS, Track};
+use crate::params::{ParamPage, Target};
 use crate::scheduler::{Scheduler, Voice};
 use crate::settings::Settings;
 
@@ -33,6 +34,7 @@ pub const SHIFT: Button = Button::CaptureMidi;
 pub const BPM: f64 = 120.0;
 pub const NOTE_LIT: LedColour = LedColour::Static(21);
 pub const SETTINGS_LIT: LedColour = LedColour::Static(21);
+pub const PARAMS_LIT: LedColour = LedColour::Static(21);
 /// Instrument ports a track can send to.
 pub const PORTS: usize = 1;
 /// Queued patterns switch in on bars of 4/4 counted from play.
@@ -46,6 +48,7 @@ pub enum Screen {
     Edit,
     Pattern,
     Settings,
+    Params,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,12 +113,16 @@ pub struct Sequencer<L: MidiPort, I: MidiPort> {
     selected: usize,
     screen: Screen,
     settings: Settings,
+    params: ParamPage,
     shift: bool,
     /// (pad, (track, pattern))
     held_pattern: Option<(Pad, Source<(usize, usize)>)>,
     held_track: Option<Source<usize>>,
     /// What each control was last sent.
     shown: HashMap<Control, LedColour>,
+    /// What each (channel, CC) was last sent since play.
+    cc_sent: HashMap<(u8, Cc), u8>,
+    rng: Rng,
 }
 
 impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
@@ -133,10 +140,13 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
             selected: 0,
             screen: Screen::Edit,
             settings: Settings::default(),
+            params: ParamPage::default(),
             shift: false,
             held_pattern: None,
             held_track: None,
             shown: HashMap::new(),
+            cc_sent: HashMap::new(),
+            rng: Rng::from_time(),
         };
         sequencer.light(Control::Button(Button::Session), STOPPED)?;
         sequencer.draw()?;
@@ -161,6 +171,15 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
 
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    pub fn params(&self) -> &ParamPage {
+        &self.params
+    }
+
+    /// Seeds the dice that step probability rolls.
+    pub fn seed(&mut self, seed: u64) {
+        self.rng = Rng(seed.max(1));
     }
 
     /// Ticks since play; 0 is step 1. `None` while stopped.
@@ -198,6 +217,7 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
             Screen::Edit => self.view.leds(self.track(), hue, self.playhead()),
             Screen::Pattern => self.pattern_leds(),
             Screen::Settings => self.settings.leds(self.track(), hue, PORTS),
+            Screen::Params => self.params.leds(self.track(), hue),
         };
         let lit = |on: bool, colour| if on { colour } else { OFF };
         leds.push(Led {
@@ -206,7 +226,11 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
         });
         leds.push(Led {
             control: Control::Button(Button::Custom),
-            colour: lit(self.screen == Screen::Settings, SETTINGS_LIT),
+            colour: match self.screen {
+                Screen::Settings => SETTINGS_LIT,
+                Screen::Params => PARAMS_LIT,
+                Screen::Edit | Screen::Pattern => OFF,
+            },
         });
         leds.extend((0..TRACKS).map(|track| Led {
             control: Control::Button(track_button(track)),
@@ -309,9 +333,35 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
         } else if self.shift {
             self.held_track = Some(Source::new(track, self.now));
         } else {
+            if track != self.selected {
+                self.params.open(Target::Base);
+            }
             self.selected = track;
             self.view.select(&self.project.tracks[track]);
         }
+    }
+
+    /// Opens the parameter page on whatever is held in the edit view, or closes it.
+    fn press_custom(&mut self) {
+        let target = match self.screen {
+            Screen::Params => return self.toggle(Screen::Params),
+            Screen::Edit => self.view.latch(),
+            Screen::Pattern | Screen::Settings => Target::Base,
+        };
+        self.params.open(target);
+        self.screen = Screen::Params;
+        self.view.select(&self.project.tracks[self.selected]);
+    }
+
+    /// Sends the selected track's base value for `cc` now.
+    fn send_base(&mut self, cc: Cc) -> Result<(), MidiError> {
+        let track = &self.project.tracks[self.selected];
+        let Some(value) = track.base[cc as usize] else {
+            return Ok(());
+        };
+        let (channel, midi) = (track.channel, cc.midi(value));
+        self.cc_sent.insert((channel, cc), midi);
+        self.instrument.send(&[0xB0 | channel, cc.number(), midi])
     }
 
     /// A Shift tap toggles the track's mute.
@@ -382,6 +432,14 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
                 }
                 return Ok(());
             }
+            Screen::Params => {
+                if !self.shift
+                    && let Some(cc) = self.params.press(track, pad)
+                {
+                    self.send_base(cc)?;
+                }
+                return Ok(());
+            }
             Screen::Edit => {}
         }
         match self.view.area(pad) {
@@ -397,8 +455,12 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
     }
 
     fn release_pad(&mut self, pad: Pad) -> Result<(), MidiError> {
-        if let Some((channel, pitch)) = self.view.release_key(pad) {
-            return self.instrument.send(&[0x80 | channel, pitch, 0]);
+        if self.view.is_key_pressed(pad) {
+            let track = &mut self.project.tracks[self.selected];
+            if let Some((channel, pitch)) = self.view.release_key(track, pad) {
+                self.instrument.send(&[0x80 | channel, pitch, 0])?;
+            }
+            return Ok(());
         }
         if self.release_pattern_pad(pad) || self.screen != Screen::Edit {
             return Ok(());
@@ -430,6 +492,7 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
     fn stop(&mut self) -> Result<(), MidiError> {
         self.transport = Transport::Stopped;
         self.position = None;
+        self.cc_sent.clear();
         self.switch_queued();
         self.instrument.send(&[STOP])?;
         self.scheduler.all_notes_off(&mut self.instrument)?;
@@ -441,9 +504,24 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
             if track.muted {
                 continue;
             }
-            let Some(step) = track.step_starting(position).filter(|s| s.active) else {
+            let Some(step) = track
+                .step_starting(position)
+                .filter(|s| s.active && !s.notes.is_empty())
+            else {
                 continue;
             };
+            if !self.rng.roll(track.step_probability(step)) {
+                continue;
+            }
+            for cc in Cc::ALL {
+                let Some(midi) = track.cc_value(step, cc).map(|v| cc.midi(v)) else {
+                    continue;
+                };
+                if self.cc_sent.insert((track.channel, cc), midi) != Some(midi) {
+                    self.instrument
+                        .send(&[0xB0 | track.channel, cc.number(), midi])?;
+                }
+            }
             for note in &step.notes {
                 let voice = Voice {
                     track: i,
@@ -460,6 +538,33 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
             }
         }
         Ok(())
+    }
+}
+
+/// Xorshift dice for step probability.
+#[derive(Debug)]
+struct Rng(u64);
+
+impl Rng {
+    fn from_time() -> Rng {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos() as u64);
+        Rng(nanos.max(1))
+    }
+
+    /// True with `percent` chance; 0 and 100 are certain and draw nothing.
+    fn roll(&mut self, percent: u8) -> bool {
+        match percent {
+            0 => false,
+            100.. => true,
+            p => {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0 % 100 < u64::from(p)
+            }
+        }
     }
 }
 
@@ -494,6 +599,8 @@ impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
                 Some(Input::ButtonPressed(Button::Custom)) => {
                     if self.shift {
                         self.toggle(Screen::Settings);
+                    } else {
+                        self.press_custom();
                     }
                 }
                 Some(Input::ButtonPressed(button)) if is_arrow(button) => match self.screen {
@@ -501,6 +608,15 @@ impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
                         self.view.arrow(&self.project.tracks[self.selected], button);
                     }
                     Screen::Settings => self.settings.arrow(button),
+                    Screen::Params => {
+                        let track = &mut self.project.tracks[self.selected];
+                        let up = button == Button::Up;
+                        if (up || button == Button::Down)
+                            && let Some(cc) = self.params.nudge(track, up, self.shift)
+                        {
+                            self.send_base(cc)?;
+                        }
+                    }
                     Screen::Pattern => {}
                 },
                 Some(Input::ButtonPressed(button)) if button_track(button).is_some() => {
@@ -558,7 +674,7 @@ impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
 mod tests {
     use super::*;
     use crate::clock::PPQN;
-    use crate::edit_view::{PLAYHEAD, PRESSED_KEY, SCALE_KEY, faint, held_step, tap_ticks};
+    use crate::edit_view::{ARROW, PLAYHEAD, PRESSED_KEY, SCALE_KEY, faint, held_step, tap_ticks};
     use crate::launchpad::Output;
     use crate::midi_port::MemoryPort;
     use crate::model::{Note, Scale, Step, StepLength};
@@ -747,6 +863,7 @@ mod tests {
         project.tracks[0].patterns[0].steps[0] = Step {
             active: false,
             notes: vec![Note::new(60, 100)],
+            ..Step::default()
         };
         let mut h = Harness::with(project);
         h.session();
@@ -1590,10 +1707,8 @@ mod tests {
     }
 
     #[test]
-    fn shift_custom_toggles_the_settings_pages_with_custom_lit_and_custom_alone_does_nothing() {
+    fn shift_custom_toggles_the_settings_pages_with_custom_lit() {
         let mut h = arpeggio();
-        h.tap_button(Button::Custom);
-        assert_eq!(h.app.screen(), Screen::Edit);
         assert_eq!(h.sim.led(CUSTOM), OFF);
         open_settings(&mut h);
         assert_eq!(h.app.screen(), Screen::Settings);
@@ -1758,5 +1873,245 @@ mod tests {
                 (0, note_off(1, note("E3")))
             ]
         );
+    }
+
+    fn ccs(h: &Harness) -> Vec<Sent> {
+        h.instrument
+            .sent()
+            .into_iter()
+            .filter(|(_, m)| m[0] & 0xF0 == 0xB0)
+            .collect()
+    }
+
+    fn cc(channel: u8, number: u8, value: u8) -> Vec<u8> {
+        vec![0xB0 | (channel - 1), number, value]
+    }
+
+    /// Holds `steps`, taps Custom, then releases them.
+    fn open_params_on(h: &mut Harness, steps: &[Pad]) {
+        for p in steps {
+            h.press(*p);
+        }
+        h.tap_button(Button::Custom);
+        for p in steps {
+            h.release(*p);
+        }
+    }
+
+    #[test]
+    fn custom_opens_the_parameter_page_latched_on_held_steps_and_again_closes_it() {
+        let mut h = arpeggio();
+        open_params_on(&mut h, &[pad(8, 2), pad(8, 4)]);
+        assert_eq!(h.app.screen(), Screen::Params);
+        assert_eq!(
+            *h.app.params().target(),
+            Target::Steps {
+                steps: vec![1, 3],
+                note: None
+            }
+        );
+        assert_eq!(h.sim.led(CUSTOM), PARAMS_LIT);
+        assert_eq!(
+            led(&h, 6, 1),
+            by_velocity(HUE, 127),
+            "step 4's velocity 100 reaches 91"
+        );
+        assert_eq!(led(&h, 7, 1), OFF);
+        assert_eq!(led(&h, 2, 2), OFF, "tune unset");
+        assert_eq!(
+            h.app.project().tracks[0].edited().steps[1],
+            arpeggio_project().tracks[0].patterns[0].steps[1],
+            "releasing the steps does not toggle them"
+        );
+        h.tap_button(Button::Custom);
+        assert_eq!(h.app.screen(), Screen::Edit);
+        assert_eq!(h.sim.led(CUSTOM), OFF);
+        assert_eq!(step_row(&h)[1], by_velocity(HUE, 100));
+    }
+
+    #[test]
+    fn custom_with_no_step_held_edits_base_values_and_shift_custom_goes_to_settings() {
+        let mut h = arpeggio();
+        h.tap_button(Button::Custom);
+        assert_eq!(*h.app.params().target(), Target::Base);
+        shift_tap(&mut h, Button::Custom);
+        assert_eq!(h.app.screen(), Screen::Settings);
+        h.tap_button(Button::Custom);
+        assert_eq!(h.app.screen(), Screen::Params);
+        assert_eq!(*h.app.params().target(), Target::Base);
+    }
+
+    #[test]
+    fn a_base_value_is_sent_as_soon_as_it_changes() {
+        let mut h = arpeggio();
+        h.tap_button(Button::Custom);
+        h.press(pad(4, 3));
+        h.press(pad(8, 2));
+        assert_eq!(ccs(&h), vec![(0, cc(1, 2, 54)), (0, cc(1, 67, 127))]);
+        assert_eq!(
+            h.app.project().tracks[0].base[Cc::Position as usize],
+            Some(54)
+        );
+    }
+
+    #[test]
+    fn up_and_down_nudge_and_shift_nudges_coarsely() {
+        let mut h = arpeggio();
+        h.tap_button(Button::Custom);
+        h.press(pad(4, 3));
+        h.tap_button(Button::Up);
+        shift_down(&mut h);
+        h.tap_button(Button::Up);
+        h.tap_button(Button::Down);
+        shift_up(&mut h);
+        h.tap_button(Button::Down);
+        let values: Vec<u8> = ccs(&h).into_iter().map(|(_, m)| m[2]).collect();
+        assert_eq!(values, vec![54, 55, 63, 55, 54]);
+        assert_eq!(h.sim.led(Control::Button(Button::Up)), ARROW);
+        assert_eq!(h.app.view().octave(), 0, "the keyboard did not move");
+    }
+
+    #[test]
+    fn a_lock_is_sent_before_its_steps_notes_and_reverts_on_the_next_step() {
+        let mut h = arpeggio();
+        h.tap_button(Button::Custom);
+        h.press(pad(4, 3));
+        h.tap_button(Button::Custom);
+        open_params_on(&mut h, &[pad(8, 2)]);
+        h.press(pad(8, 3));
+        h.tap_button(Button::Custom);
+        h.instrument.clear();
+        h.session();
+        h.advance(19);
+        let sent: Vec<Sent> = h
+            .instrument
+            .sent_without_clock()
+            .into_iter()
+            .filter(|(_, m)| m[0] & 0xF0 != 0x80)
+            .collect();
+        assert_eq!(
+            sent,
+            vec![
+                (1, note_on(1, note("C3"), 100)),
+                (7, cc(1, 2, 127)),
+                (7, note_on(1, note("E3"), 100)),
+                (13, cc(1, 2, 54)),
+                (13, note_on(1, note("G3"), 100)),
+                (19, note_on(1, note("C4"), 100)),
+            ],
+            "54 was already sent; unchanged values are not resent"
+        );
+    }
+
+    #[test]
+    fn stopping_forgets_what_was_sent_so_play_sends_it_again() {
+        let mut h = arpeggio();
+        h.tap_button(Button::Custom);
+        h.press(pad(4, 3));
+        h.session();
+        h.advance(2);
+        h.session();
+        h.instrument.clear();
+        h.session();
+        h.advance(1);
+        assert_eq!(ccs(&h), vec![(3, cc(1, 2, 54))]);
+    }
+
+    #[test]
+    fn a_lock_with_no_base_value_does_not_revert() {
+        let mut h = arpeggio();
+        open_params_on(&mut h, &[pad(8, 2)]);
+        h.press(pad(5, 2));
+        h.session();
+        h.advance(48);
+        assert_eq!(
+            ccs(&h),
+            vec![(7, cc(1, 67, 64))],
+            "sent once, kept through the loop"
+        );
+    }
+
+    #[test]
+    fn a_track_at_0_percent_is_silent_unless_a_step_locks_100() {
+        let mut h = arpeggio();
+        h.tap_button(Button::Custom);
+        h.press(pad(4, 3));
+        h.press(pad(1, 8));
+        assert_eq!(h.app.project().tracks[0].probability, 0);
+        h.tap_button(Button::Custom);
+        h.instrument.clear();
+        h.session();
+        h.advance(48);
+        assert!(ons(&h).is_empty());
+        assert!(ccs(&h).is_empty(), "skipped steps send nothing");
+        open_params_on(&mut h, &[pad(8, 3)]);
+        h.press(pad(8, 8));
+        h.instrument.clear();
+        h.advance(96);
+        assert_eq!(
+            ons(&h).into_iter().map(|(_, m)| m[1]).collect::<Vec<_>>(),
+            vec![note("G3"), note("G3")]
+        );
+    }
+
+    #[test]
+    fn a_step_at_50_percent_plays_about_half_its_loops() {
+        let mut h = arpeggio();
+        open_params_on(&mut h, &[pad(8, 1)]);
+        h.press(pad(5, 8));
+        h.session();
+        h.advance(48 * 200);
+        let c3s = ons(&h).iter().filter(|(t, _)| (t - 1) % 48 == 0).count();
+        assert!((70..=130).contains(&c3s), "{c3s} of 200");
+        let others = ons(&h).len() - c3s;
+        assert_eq!(others, 200 * 6, "other steps always play");
+    }
+
+    #[test]
+    fn hold_step_and_key_then_custom_edits_that_note_only_and_keeps_it() {
+        let mut h = arpeggio();
+        h.press(pad(8, 1));
+        h.press(pad(1, 3));
+        h.release(pad(1, 3));
+        h.press(pad(1, 1));
+        h.tap_button(Button::Custom);
+        h.release(pad(1, 1));
+        h.release(pad(8, 1));
+        assert_eq!(
+            *h.app.params().target(),
+            Target::Steps {
+                steps: vec![0],
+                note: Some(note("C3"))
+            }
+        );
+        h.press(pad(1, 1));
+        h.press(pad(5, 7));
+        let notes = &h.app.project().tracks[0].edited().steps[0].notes;
+        assert_eq!(
+            *notes,
+            vec![
+                Note {
+                    pitch: note("C3"),
+                    velocity: 1,
+                    length: 12
+                },
+                Note::new(note("E3"), 127)
+            ]
+        );
+    }
+
+    #[test]
+    fn selecting_another_track_on_the_parameter_page_edits_its_base_values() {
+        let mut h = Harness::new();
+        open_params_on(&mut h, &[pad(8, 1)]);
+        h.tap_button(Button::Scene(7));
+        assert_eq!(h.app.screen(), Screen::Params);
+        assert_eq!(*h.app.params().target(), Target::Base);
+        h.press(pad(3, 4));
+        assert_eq!(
+            h.app.project().tracks[1].base[Cc::Density as usize],
+            Some(36)
+        );
+        assert_eq!(ccs(&h), vec![(0, cc(2, 3, 36))]);
     }
 }
