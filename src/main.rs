@@ -1,7 +1,8 @@
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use launchpad_sequencer::app::DemoApp;
+use launchpad_sequencer::app::{App, DemoApp};
+use launchpad_sequencer::midir_port::{LAUNCHPAD_PORT, MidirPort};
 use launchpad_sequencer::tui::{Launchpad, Tui, parse_args};
 use ratatui::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
@@ -18,11 +19,16 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if launchpad == Launchpad::Real {
-        eprintln!("--launchpad real is not available until JAC-93");
-        return ExitCode::FAILURE;
+    match launchpad {
+        Launchpad::Sim => run(Tui::new(DemoApp::start)),
+        Launchpad::Real => run(MidirPort::open(LAUNCHPAD_PORT)
+            .map_err(|e| e.to_string())
+            .and_then(|port| Tui::with_launchpad(port, DemoApp::start))),
     }
-    let mut tui = match Tui::new(DemoApp::start) {
+}
+
+fn run<A: App>(tui: Result<Tui<A>, String>) -> ExitCode {
+    let mut tui = match tui {
         Ok(t) => t,
         Err(e) => {
             eprintln!("{e}");

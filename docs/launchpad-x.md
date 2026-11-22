@@ -11,7 +11,7 @@ The device exposes two USB MIDI port pairs:
 | `LPX DAW In/Out` (1st) | DAW / Session mode. **Not used.** |
 | `LPX MIDI In/Out` (2nd) | Programmer mode input and LED output. **Use this one.** |
 
-Match the port by the substring `LPX MIDI`; exact ALSA names are unverified.
+Match the port by the substring `LPX MIDI`. Verified ALSA sequencer names: client `Launchpad X` (its number varies), port 0 `Launchpad X LPX DAW In`, port 1 `Launchpad X LPX MIDI In`. Each is one bidirectional port, so the input and output share the `... In` name.
 
 ## Programmer mode [p7–8]
 
@@ -22,6 +22,8 @@ All SysEx starts with the header `F0 00 20 29 02 0C`, then a command byte.
 | Enter programmer mode | `F0 00 20 29 02 0C 0E 01 F7` |
 | Exit to live mode (do this on shutdown) | `F0 00 20 29 02 0C 0E 00 F7` |
 | Read back current mode | `F0 00 20 29 02 0C 0E F7` → device replies `... 0E <mode> F7` |
+
+Verified on the device: setting the mode (enter or exit) also makes it send `... 0E <mode> F7` unprompted. Ignore or drain it before reading the mode back.
 
 - In programmer mode the whole surface goes dark, and every pad and button sends a message and can be lit.
 - Programmer mode disables the Setup menu (hold Session). Return to live mode on exit, or the user is stuck until a power cycle.
