@@ -35,8 +35,12 @@ fn main() {
     let stamps = Arc::new(Mutex::new(Vec::new()));
     let bpm = Project::demo().bpm;
     let (app_launchpad, mut device) = MemoryPort::pair();
-    let app =
-        Sequencer::start(app_launchpad, Stamps(Arc::clone(&stamps)), Project::demo()).unwrap();
+    let app = Sequencer::start(
+        app_launchpad,
+        vec![Stamps(Arc::clone(&stamps))],
+        Project::demo(),
+    )
+    .unwrap();
     device
         .send(&Input::ButtonPressed(Button::Session).encode())
         .unwrap();

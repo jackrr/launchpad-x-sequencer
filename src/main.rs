@@ -1,12 +1,15 @@
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use launchpad_sequencer::app::Sequencer;
+use launchpad_sequencer::config::{self, Config};
 use launchpad_sequencer::midi_port::{MemoryPort, MidiPort};
-use launchpad_sequencer::midir_port::{LAUNCHPAD_PORT, MidirPort};
+use launchpad_sequencer::midir_port::{MidirDevices, MidirPort};
 use launchpad_sequencer::model::Project;
 use launchpad_sequencer::profile::{PROFILES_DIR, Profile};
+use launchpad_sequencer::reconnect::{Monitored, PortEvent, Reconnecting, Watcher, WatcherThread};
 use launchpad_sequencer::runner::Runner;
 use launchpad_sequencer::save::{self, Saver};
 use launchpad_sequencer::simulator::Simulator;
@@ -18,53 +21,11 @@ use ratatui::crossterm::execute;
 
 const FRAME: Duration = Duration::from_millis(16);
 
+type Output = Monitored<Reconnecting<MidirPort>>;
+
 fn main() -> ExitCode {
-    let args = match parse_args(std::env::args().skip(1)) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!(
-                "{e}\nusage: launchpad-sequencer [--launchpad sim|real] [--profile <name>] \
-                 [--project <file>]"
-            );
-            return ExitCode::FAILURE;
-        }
-    };
-    let profile = match Profile::load(&args.profile, Path::new(PROFILES_DIR)) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let Some(path) = args.project.or_else(save::default_path) else {
-        eprintln!("no HOME to save the project under; give --project <file>");
-        return ExitCode::FAILURE;
-    };
-    let project = match save::load(&path) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let saver = Saver::spawn(path);
-    let started = match args.launchpad {
-        Launchpad::Sim => {
-            let (app_launchpad, device) = MemoryPort::pair();
-            start(
-                app_launchpad,
-                Some(Simulator::new(device)),
-                profile,
-                project,
-                &saver,
-            )
-        }
-        Launchpad::Real => MidirPort::open(LAUNCHPAD_PORT)
-            .map_err(|e| e.to_string())
-            .and_then(|port| start(port, None, profile, project, &saver)),
-    };
-    match started {
-        Ok((runner, tui)) => run(runner, saver, tui),
+    match setup() {
+        Ok(s) => run(s),
         Err(e) => {
             eprintln!("{e}");
             ExitCode::FAILURE
@@ -72,25 +33,110 @@ fn main() -> ExitCode {
     }
 }
 
-fn start<L: MidiPort + Send + 'static>(
-    launchpad: L,
-    sim: Option<Simulator<MemoryPort>>,
-    profile: Profile,
-    project: Project,
-    saver: &Saver,
-) -> Result<(Runner, Tui), String> {
-    let (app_instrument, instrument) = MemoryPort::pair();
-    let mut app =
-        Sequencer::start(launchpad, app_instrument, project).map_err(|e| e.to_string())?;
-    app.set_profile(0, profile).map_err(|e| e.to_string())?;
-    let changes = saver.sender();
-    let runner = Runner::spawn(app, move |p| {
-        let _ = changes.send(p);
-    });
-    Ok((runner, Tui::new(sim, instrument)))
+struct Setup {
+    runner: Runner,
+    saver: Saver,
+    tui: Tui,
+    watcher: Option<WatcherThread>,
+    port_events: Option<Receiver<PortEvent>>,
 }
 
-fn run(runner: Runner, saver: Saver, mut tui: Tui) -> ExitCode {
+fn setup() -> Result<Setup, String> {
+    let args = parse_args(std::env::args().skip(1)).map_err(|e| {
+        format!(
+            "{e}\nusage: launchpad-sequencer [--launchpad sim|real] [--config <file>] \
+             [--project <file>]"
+        )
+    })?;
+    let config = match args.config.or_else(config::default_path) {
+        Some(path) => Config::load(&path)?,
+        None => Config::default(),
+    };
+    let profiles = config
+        .outputs
+        .iter()
+        .map(|o| Profile::load(&o.profile, Path::new(PROFILES_DIR)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let path = args
+        .project
+        .or_else(save::default_path)
+        .ok_or("no HOME to save the project under; give --project <file>")?;
+    let project = save::load(&path)?;
+
+    let real_launchpad = args.launchpad == Launchpad::Real;
+    let needs_devices = real_launchpad || config.outputs.iter().any(|o| o.port.is_some());
+    let mut watcher = if needs_devices {
+        let devices = MidirDevices::new().map_err(|e| e.to_string())?;
+        Some(Watcher::new(devices))
+    } else {
+        None
+    };
+    let launchpad = watcher
+        .as_mut()
+        .filter(|_| real_launchpad)
+        .map(|(w, _)| w.watch("Launchpad", &config.launchpad, true));
+    let mut monitors = Vec::new();
+    let mut outputs: Vec<Output> = Vec::new();
+    for (i, output) in config.outputs.iter().enumerate() {
+        let (monitor, far) = MemoryPort::pair();
+        monitors.push(far);
+        let device = output.port.as_ref().map(|port| {
+            let (w, _) = watcher.as_mut().expect("devices for a port");
+            w.watch(&format!("output {} ({port})", i + 1), port, false)
+        });
+        outputs.push(Monitored::new(monitor, device));
+    }
+    let (watcher, port_events) = match watcher {
+        Some((mut w, events)) => {
+            w.scan();
+            (Some(w.spawn()), Some(events))
+        }
+        None => (None, None),
+    };
+
+    let saver = Saver::spawn(path);
+    let (runner, sim) = match launchpad {
+        Some(port) => (start(port, outputs, profiles, project, &saver)?, None),
+        None => {
+            let (app_launchpad, device) = MemoryPort::pair();
+            let runner = start(app_launchpad, outputs, profiles, project, &saver)?;
+            (runner, Some(Simulator::new(device)))
+        }
+    };
+    Ok(Setup {
+        runner,
+        saver,
+        tui: Tui::new(sim, monitors),
+        watcher,
+        port_events,
+    })
+}
+
+fn start<L: MidiPort + Send + 'static>(
+    launchpad: L,
+    outputs: Vec<Output>,
+    profiles: Vec<Profile>,
+    project: Project,
+    saver: &Saver,
+) -> Result<Runner, String> {
+    let mut app = Sequencer::start(launchpad, outputs, project).map_err(|e| e.to_string())?;
+    for (port, profile) in profiles.into_iter().enumerate() {
+        app.set_profile(port, profile).map_err(|e| e.to_string())?;
+    }
+    let changes = saver.sender();
+    Ok(Runner::spawn(app, move |p| {
+        let _ = changes.send(p);
+    }))
+}
+
+fn run(setup: Setup) -> ExitCode {
+    let Setup {
+        runner,
+        saver,
+        mut tui,
+        watcher,
+        port_events,
+    } = setup;
     let mut terminal = ratatui::init();
     let result = execute!(std::io::stdout(), EnableMouseCapture).and_then(|_| {
         let start = Instant::now();
@@ -100,6 +146,9 @@ fn run(runner: Runner, saver: Saver, mut tui: Tui) -> ExitCode {
             }
             for e in saver.errors() {
                 tui.save_error(e);
+            }
+            for e in port_events.iter().flat_map(|r| r.try_iter()) {
+                tui.port_event(e);
             }
             tui.step();
             terminal.draw(|f| tui.render(f, start.elapsed()))?;
@@ -120,6 +169,9 @@ fn run(runner: Runner, saver: Saver, mut tui: Tui) -> ExitCode {
         }
     });
     let shutdown_errors = runner.stop();
+    if let Some(w) = watcher {
+        w.stop();
+    }
     let save_errors = saver.stop();
     let _ = execute!(std::io::stdout(), DisableMouseCapture);
     ratatui::restore();

@@ -244,6 +244,16 @@ impl EditView {
         key.sounding.then_some((key.channel, key.pitch))
     }
 
+    /// Releases every held step and key, with no taps. Returns the channel and pitch of each
+    /// sounding key to end.
+    pub fn release_all(&mut self, track: &mut Track) -> Vec<(u8, u8)> {
+        self.held_steps.clear();
+        let pads: Vec<Pad> = self.pressed_keys.iter().map(|k| k.pad).collect();
+        pads.into_iter()
+            .filter_map(|pad| self.release_key(track, pad))
+            .collect()
+    }
+
     /// What the parameter page edits: the held steps, and the latest key held with them.
     /// Keys held now no longer remove their notes.
     pub fn latch(&mut self) -> Target {

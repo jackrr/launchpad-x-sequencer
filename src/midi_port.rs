@@ -21,6 +21,11 @@ pub trait MidiPort {
 
     /// Returns the next received message without blocking, or `Ok(None)` if none is waiting.
     fn try_recv(&mut self) -> Result<Option<Vec<u8>>, MidiError>;
+
+    /// True once each time the device behind the port connects.
+    fn take_reconnected(&mut self) -> bool {
+        false
+    }
 }
 
 pub struct MemoryPort {

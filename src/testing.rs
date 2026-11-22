@@ -136,12 +136,56 @@ pub fn note(name: &str) -> u8 {
         .unwrap_or_else(|| panic!("note {name:?} out of range"))
 }
 
-/// A `Sequencer` wired to a `Simulator`, a `FakeClock` and a `RecordingPort` instrument.
+/// A port the test can swap for a new one, as if its device was unplugged and plugged back in.
+pub struct Pluggable<P> {
+    shared: Arc<Mutex<(P, bool)>>,
+}
+
+impl<P> Pluggable<P> {
+    /// The port, and the handle that replugs it.
+    pub fn new(port: P) -> (Pluggable<P>, Plug<P>) {
+        let shared = Arc::new(Mutex::new((port, false)));
+        let plug = Plug {
+            shared: Arc::clone(&shared),
+        };
+        (Pluggable { shared }, plug)
+    }
+}
+
+impl<P: MidiPort> MidiPort for Pluggable<P> {
+    fn send(&mut self, message: &[u8]) -> Result<(), MidiError> {
+        self.shared.lock().unwrap().0.send(message)
+    }
+
+    fn try_recv(&mut self) -> Result<Option<Vec<u8>>, MidiError> {
+        self.shared.lock().unwrap().0.try_recv()
+    }
+
+    fn take_reconnected(&mut self) -> bool {
+        std::mem::take(&mut self.shared.lock().unwrap().1)
+    }
+}
+
+pub struct Plug<P> {
+    shared: Arc<Mutex<(P, bool)>>,
+}
+
+impl<P> Plug<P> {
+    pub fn replug(&self, port: P) {
+        *self.shared.lock().unwrap() = (port, true);
+    }
+}
+
+/// A `Sequencer` wired to a `Simulator`, a `FakeClock` and `RecordingPort` outputs.
 pub struct Harness {
     pub sim: Simulator<MemoryPort>,
-    pub app: Sequencer<MemoryPort, RecordingPort>,
+    pub app: Sequencer<Pluggable<MemoryPort>, Pluggable<RecordingPort>>,
     pub clock: FakeClock,
+    /// Output 1.
     pub instrument: RecordingPort,
+    pub outputs: Vec<RecordingPort>,
+    pub launchpad_plug: Plug<MemoryPort>,
+    pub output_plugs: Vec<Plug<RecordingPort>>,
 }
 
 impl Harness {
@@ -151,16 +195,26 @@ impl Harness {
     }
 
     pub fn with(project: Project) -> Harness {
+        Harness::with_outputs(project, 1)
+    }
+
+    pub fn with_outputs(project: Project, outputs: usize) -> Harness {
         let (app_launchpad, device) = MemoryPort::pair();
+        let (app_launchpad, launchpad_plug) = Pluggable::new(app_launchpad);
         let clock = FakeClock::new();
-        let instrument = clock.recording_port();
-        let mut app = Sequencer::start(app_launchpad, instrument.clone(), project).unwrap();
+        let recorders: Vec<RecordingPort> = (0..outputs).map(|_| clock.recording_port()).collect();
+        let (app_outputs, output_plugs) =
+            recorders.iter().map(|r| Pluggable::new(r.clone())).unzip();
+        let mut app = Sequencer::start(app_launchpad, app_outputs, project).unwrap();
         app.seed(1);
         let mut harness = Harness {
             sim: Simulator::new(device),
             app,
             clock,
-            instrument,
+            instrument: recorders[0].clone(),
+            outputs: recorders,
+            launchpad_plug,
+            output_plugs,
         };
         harness.sync();
         harness
@@ -200,6 +254,20 @@ impl Harness {
     /// Taps Session: play or stop.
     pub fn session(&mut self) {
         self.tap_button(Button::Session);
+    }
+
+    /// Plugs in a fresh Launchpad in place of the old one, then syncs.
+    pub fn replug_launchpad(&mut self) {
+        let (app_launchpad, device) = MemoryPort::pair();
+        self.launchpad_plug.replug(app_launchpad);
+        self.sim = Simulator::new(device);
+        self.sync();
+    }
+
+    /// Unplugs output `port` and plugs it back in, then syncs.
+    pub fn replug_output(&mut self, port: usize) {
+        self.output_plugs[port].replug(self.outputs[port].clone());
+        self.sync();
     }
 }
 

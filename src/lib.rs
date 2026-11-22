@@ -1,5 +1,6 @@
 pub mod app;
 pub mod clock;
+pub mod config;
 pub mod edit_view;
 pub mod global;
 pub mod launchpad;
@@ -9,6 +10,7 @@ pub mod model;
 pub mod palette;
 pub mod params;
 pub mod profile;
+pub mod reconnect;
 pub mod runner;
 pub mod save;
 pub mod scheduler;

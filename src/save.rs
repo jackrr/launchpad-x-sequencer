@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::app::PORTS;
+use crate::config::MAX_OUTPUTS;
 use crate::model::{
     Cc, CcValues, MAX_BPM, MAX_STEPS, MAX_SWING, MAX_VALUE, MIN_BPM, MIN_SWING, Note, PATTERNS,
     Project, Scale, Step, StepLength, TRACKS, Track,
@@ -203,7 +203,10 @@ impl TrackFile {
         t.muted = self.muted.unwrap_or(t.muted);
         t.probability = self.probability.unwrap_or(t.probability);
         t.last_entered = self.last_entered.unwrap_or(t.last_entered);
-        check(t.port < PORTS, format!("port {} does not exist", t.port))?;
+        check(
+            t.port < MAX_OUTPUTS,
+            format!("port {} does not exist", t.port),
+        )?;
         check(t.channel < 16, format!("channel {} is above 15", t.channel))?;
         check(
             (1..=MAX_STEPS).contains(&t.length),
@@ -574,7 +577,7 @@ mod tests {
             "bpm = 120".to_string(),
             "bpm = 120\nswing = 50\ntempo = 3".to_string(),
             "bpm = 120\nswing = 50\n[[tracks]]\nindex = 8".to_string(),
-            track("port = 1"),
+            track("port = 8"),
             track("channel = 16"),
             track("length = 0"),
             track("length = 65"),

@@ -7,11 +7,12 @@ use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Paragraph};
+use ratatui::widgets::{Block, Paragraph, Wrap};
 
 use crate::launchpad::{Button, Control, LedColour};
 use crate::midi_port::{MemoryPort, MidiError, MidiPort};
 use crate::palette;
+use crate::reconnect::PortEvent;
 use crate::simulator::Simulator;
 
 pub const CELL_WIDTH: u16 = 5;
@@ -33,8 +34,8 @@ pub enum Launchpad {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Args {
     pub launchpad: Launchpad,
-    /// The instrument profile's name.
-    pub profile: String,
+    /// The config file; `None` for the default.
+    pub config: Option<PathBuf>,
     /// Where the project is saved; `None` for the default.
     pub project: Option<PathBuf>,
 }
@@ -42,7 +43,7 @@ pub struct Args {
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut parsed = Args {
         launchpad: Launchpad::Sim,
-        profile: "gr1".to_string(),
+        config: None,
         project: None,
     };
     let mut args = args.into_iter();
@@ -55,8 +56,8 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String
                     other => return Err(format!("--launchpad takes sim or real, got {other:?}")),
                 }
             }
-            "--profile" => {
-                parsed.profile = args.next().ok_or("--profile takes a profile name")?;
+            "--config" => {
+                parsed.config = Some(args.next().ok_or("--config takes a file path")?.into());
             }
             "--project" => {
                 parsed.project = Some(args.next().ok_or("--project takes a file path")?.into());
@@ -69,19 +70,31 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogLine {
-    Midi(Vec<u8>),
+    /// A message sent to output `output` (0 is output 1).
+    Midi {
+        output: usize,
+        message: Vec<u8>,
+    },
     Error(String),
+    Port(PortEvent),
 }
 
 impl LogLine {
     pub fn text(&self) -> String {
         match self {
-            LogLine::Midi(m) => format!("{:<9} {}", hex(m), describe(m))
-                .trim_end()
-                .to_string(),
+            LogLine::Midi { output, message } => {
+                format!("{} {:<9} {}", output + 1, hex(message), describe(message))
+                    .trim_end()
+                    .to_string()
+            }
             LogLine::Error(e) => format!("! {e}"),
+            LogLine::Port(e) => format!("- {} {}", e.label, connection(e.connected)),
         }
     }
+}
+
+fn connection(connected: bool) -> &'static str {
+    if connected { "connected" } else { "waiting" }
 }
 
 fn hex(message: &[u8]) -> String {
@@ -203,24 +216,45 @@ fn cell_rect(origin: (u16, u16), control: Control) -> Rect {
 /// The simulator (none with a real Launchpad) and the instrument log, without a terminal. The app runs elsewhere.
 pub struct Tui {
     sim: Option<Simulator<MemoryPort>>,
-    instrument: MemoryPort,
+    outputs: Vec<MemoryPort>,
     log: VecDeque<LogLine>,
+    /// Each port's latest event, in the order first reported.
+    ports: Vec<PortEvent>,
     latched: HashSet<Control>,
     clicked: Option<Control>,
     grid_origin: (u16, u16),
 }
 
 impl Tui {
-    /// `instrument` is the far end of the app's instrument port.
-    pub fn new(sim: Option<Simulator<MemoryPort>>, instrument: MemoryPort) -> Self {
+    /// `outputs` are the far ends of the app's monitored output ports.
+    pub fn new(sim: Option<Simulator<MemoryPort>>, outputs: Vec<MemoryPort>) -> Self {
         Tui {
             sim,
-            instrument,
+            outputs,
             log: VecDeque::new(),
+            ports: Vec::new(),
             latched: HashSet::new(),
             clicked: None,
             grid_origin: (0, 0),
         }
+    }
+
+    /// Logs the event and shows the port's state.
+    pub fn port_event(&mut self, event: PortEvent) {
+        match self.ports.iter_mut().find(|p| p.label == event.label) {
+            Some(port) => *port = event.clone(),
+            None => self.ports.push(event.clone()),
+        }
+        self.push(LogLine::Port(event));
+    }
+
+    /// e.g. "Launchpad: connected  output 1: waiting"
+    pub fn port_status(&self) -> String {
+        self.ports
+            .iter()
+            .map(|p| format!("{}: {}", p.label, connection(p.connected)))
+            .collect::<Vec<_>>()
+            .join("  ")
     }
 
     pub fn simulator(&self) -> Option<&Simulator<MemoryPort>> {
@@ -240,14 +274,16 @@ impl Tui {
         if let Some(Err(e)) = self.sim.as_mut().map(Simulator::poll) {
             self.push(LogLine::Error(e.to_string()));
         }
-        loop {
-            match self.instrument.try_recv() {
-                Ok(Some(m)) if m == [0xF8] => {}
-                Ok(Some(m)) => self.push(LogLine::Midi(m)),
-                Ok(None) => break,
-                Err(e) => {
-                    self.push(LogLine::Error(format!("instrument: {e}")));
-                    break;
+        for output in 0..self.outputs.len() {
+            loop {
+                match self.outputs[output].try_recv() {
+                    Ok(Some(m)) if m == [0xF8] => {}
+                    Ok(Some(message)) => self.push(LogLine::Midi { output, message }),
+                    Ok(None) => break,
+                    Err(e) => {
+                        self.push(LogLine::Error(format!("output {}: {e}", output + 1)));
+                        break;
+                    }
                 }
             }
         }
@@ -336,9 +372,9 @@ impl Tui {
     pub fn render(&mut self, frame: &mut Frame, elapsed: Duration) {
         let Some(sim) = self.sim.as_ref() else {
             let [log, help] =
-                Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(frame.area());
+                Layout::vertical([Constraint::Fill(1), Constraint::Length(2)]).areas(frame.area());
             self.render_log(frame, log);
-            frame.render_widget(Paragraph::new("real Launchpad  q: quit"), help);
+            self.render_help(frame, help, "real Launchpad  q: quit");
             return;
         };
         let [grid, log] = Layout::horizontal([Constraint::Length(GRID_WIDTH), Constraint::Fill(1)])
@@ -385,11 +421,17 @@ impl Tui {
             );
         }
 
-        frame.render_widget(
-            Paragraph::new("left click: press  right click: latch  q: quit"),
+        self.render_help(
+            frame,
             help,
+            "left click: press  right click: latch  q: quit",
         );
         self.render_log(frame, log);
+    }
+
+    fn render_help(&self, frame: &mut Frame, area: Rect, help: &str) {
+        let lines = vec![Line::from(help.to_string()), Line::from(self.port_status())];
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
     }
 
     fn render_log(&self, frame: &mut Frame, log: Rect) {
@@ -400,8 +442,9 @@ impl Tui {
             .iter()
             .skip(skip)
             .map(|l| match l {
-                LogLine::Midi(_) => Line::from(l.text()),
+                LogLine::Midi { .. } => Line::from(l.text()),
                 LogLine::Error(_) => Line::styled(l.text(), Style::new().fg(Color::Red)),
+                LogLine::Port(_) => Line::styled(l.text(), Style::new().fg(Color::Yellow)),
             })
             .collect();
         frame.render_widget(
@@ -435,14 +478,15 @@ mod tests {
         fn new(with_sim: bool) -> (Rig, Option<Simulator<MemoryPort>>) {
             let (app_launchpad, device) = MemoryPort::pair();
             let (app_instrument, instrument) = MemoryPort::pair();
-            let app = Sequencer::start(app_launchpad, app_instrument, Project::demo()).unwrap();
+            let app =
+                Sequencer::start(app_launchpad, vec![app_instrument], Project::demo()).unwrap();
             let (sim, device) = if with_sim {
                 (Some(Simulator::new(device)), None)
             } else {
                 (None, Some(Simulator::new(device)))
             };
             let mut rig = Rig {
-                tui: Tui::new(sim, instrument),
+                tui: Tui::new(sim, vec![instrument]),
                 app,
             };
             rig.step();
@@ -495,7 +539,7 @@ mod tests {
     }
 
     #[test]
-    fn launchpad_flag_defaults_to_the_simulator_and_profile_to_gr1() {
+    fn launchpad_flag_defaults_to_the_simulator() {
         let args = |a: &[&str]| parse_args(a.iter().map(|s| s.to_string()));
         let launchpad = |a: &[&str]| args(a).map(|a| a.launchpad);
         assert_eq!(launchpad(&[]), Ok(Launchpad::Sim));
@@ -504,16 +548,19 @@ mod tests {
         assert!(args(&["--launchpad"]).is_err());
         assert!(args(&["--launchpad", "usb"]).is_err());
         assert!(args(&["--verbose"]).is_err());
-        assert_eq!(args(&[]).unwrap().profile, "gr1");
+        assert!(
+            args(&["--profile", "gr1"]).is_err(),
+            "profiles are in the config"
+        );
         assert_eq!(
-            args(&["--profile", "generic", "--launchpad", "real"]),
+            args(&["--config", "lp.toml", "--launchpad", "real"]),
             Ok(Args {
                 launchpad: Launchpad::Real,
-                profile: "generic".to_string(),
+                config: Some(PathBuf::from("lp.toml")),
                 project: None,
             })
         );
-        assert!(args(&["--profile"]).is_err());
+        assert!(args(&["--config"]).is_err());
         assert_eq!(
             args(&["--project", "song.toml"]).unwrap().project,
             Some(PathBuf::from("song.toml"))
@@ -556,7 +603,10 @@ mod tests {
         assert_eq!(rig.sim().led(p), crate::edit_view::SCALE_KEY);
         assert_eq!(
             texts(&rig.tui),
-            vec!["90 45 64  NoteOn ch1 A3 v100", "80 45 00  NoteOff ch1 A3"]
+            vec![
+                "1 90 45 64  NoteOn ch1 A3 v100",
+                "1 80 45 00  NoteOff ch1 A3"
+            ]
         );
     }
 
@@ -644,7 +694,7 @@ mod tests {
             };
             port.send(&m).unwrap();
         }
-        let mut tui = Tui::new(Some(Simulator::new(device)), instrument);
+        let mut tui = Tui::new(Some(Simulator::new(device)), vec![instrument]);
         tui.step();
         Scripted {
             tui,
@@ -665,8 +715,8 @@ mod tests {
             texts(&s.tui),
             vec![
                 "! Launchpad not in programmer mode for [90, 0B, 05]".to_string(),
-                "FA".to_string(),
-                "B3 07 64  CC ch4 7 100".to_string(),
+                "1 FA".to_string(),
+                "1 B3 07 64  CC ch4 7 100".to_string(),
             ]
         );
     }
@@ -680,11 +730,10 @@ mod tests {
         assert_eq!(s.tui.log().count(), LOG_CAPACITY);
         assert_eq!(
             s.tui.log().last(),
-            Some(&LogLine::Midi(vec![
-                0xB0,
-                1,
-                ((LOG_CAPACITY + 4) % 128) as u8
-            ]))
+            Some(&LogLine::Midi {
+                output: 0,
+                message: vec![0xB0, 1, ((LOG_CAPACITY + 4) % 128) as u8],
+            })
         );
     }
 
@@ -786,7 +835,10 @@ mod tests {
         rig.step();
         assert_eq!(
             texts(&rig.tui),
-            vec!["90 3C 5A  NoteOn ch1 C3 v90", "80 3C 00  NoteOff ch1 C3"]
+            vec![
+                "1 90 3C 5A  NoteOn ch1 C3 v90",
+                "1 80 3C 00  NoteOff ch1 C3"
+            ]
         );
     }
 
@@ -797,7 +849,7 @@ mod tests {
         rig.mouse(left_down(Control::Pad(pad(1, 1))));
         device.press(pad(2, 1), 100).unwrap();
         rig.step();
-        assert_eq!(texts(&rig.tui), vec!["90 41 64  NoteOn ch1 F3 v100"]);
+        assert_eq!(texts(&rig.tui), vec!["1 90 41 64  NoteOn ch1 F3 v100"]);
 
         let screen = screen(&draw(&mut rig.tui));
         assert!(screen.contains("Instrument MIDI"));
@@ -805,5 +857,48 @@ mod tests {
         assert!(screen.contains("real Launchpad  q: quit"));
         assert!(!screen.contains("Launchpad X ("));
         assert!(!screen.contains("Cap"));
+    }
+
+    #[test]
+    fn each_output_is_logged_with_its_number() {
+        let (mut first, first_far) = MemoryPort::pair();
+        let (mut second, second_far) = MemoryPort::pair();
+        let (_launchpad, device) = MemoryPort::pair();
+        let mut tui = Tui::new(Some(Simulator::new(device)), vec![first_far, second_far]);
+        first.send(&[0x90, 60, 100]).unwrap();
+        second.send(&[0xF8]).unwrap();
+        second.send(&[0x91, 62, 90]).unwrap();
+        tui.step();
+        assert_eq!(
+            texts(&tui),
+            vec![
+                "1 90 3C 64  NoteOn ch1 C3 v100",
+                "2 91 3E 5A  NoteOn ch2 D3 v90"
+            ]
+        );
+    }
+
+    #[test]
+    fn port_events_are_logged_and_the_latest_state_of_each_port_shown() {
+        let mut rig = demo();
+        let event = |label: &str, connected| PortEvent {
+            label: label.to_string(),
+            connected,
+        };
+        rig.tui.port_event(event("output 1 (UM-ONE)", false));
+        rig.tui.port_event(event("output 2 (Minilogue)", true));
+        rig.tui.port_event(event("output 1 (UM-ONE)", true));
+        assert_eq!(
+            texts(&rig.tui),
+            vec![
+                "- output 1 (UM-ONE) waiting",
+                "- output 2 (Minilogue) connected",
+                "- output 1 (UM-ONE) connected",
+            ]
+        );
+        let status = "output 1 (UM-ONE): connected  output 2 (Minilogue): connected";
+        assert_eq!(rig.tui.port_status(), status);
+        let screen = screen(&draw(&mut rig.tui));
+        assert!(screen.contains("output 1 (UM-ONE): connected"), "{screen}");
     }
 }

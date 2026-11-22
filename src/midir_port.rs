@@ -1,9 +1,12 @@
 use std::fmt;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use midir::{Ignore, MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
+use midir::{
+    Ignore, MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection, MidiOutputPort,
+};
 
 use crate::midi_port::{MidiError, MidiPort};
+use crate::reconnect::Devices;
 
 const CLIENT: &str = "launchpad-sequencer";
 pub const LAUNCHPAD_PORT: &str = "LPX MIDI";
@@ -53,14 +56,21 @@ pub fn find_port(names: &[String], pattern: &str) -> Result<usize, OpenError> {
         })
 }
 
-/// A hardware MIDI input and output pair, opened by port name.
+/// A hardware MIDI output, and its input unless opened output-only, opened by port name.
 pub struct MidirPort {
     output: MidiOutputConnection,
-    rx: Receiver<Vec<u8>>,
-    _input: MidiInputConnection<()>,
+    input: Option<(Receiver<Vec<u8>>, MidiInputConnection<()>)>,
 }
 
 impl MidirPort {
+    /// Opens the first output whose name contains `pattern`, ignoring case. Nothing is received.
+    pub fn open_output(pattern: &str) -> Result<MidirPort, OpenError> {
+        Ok(MidirPort {
+            output: connect_output(pattern)?,
+            input: None,
+        })
+    }
+
     /// Opens the first input and output whose names contain `pattern`, ignoring case.
     pub fn open(pattern: &str) -> Result<MidirPort, OpenError> {
         let mut input = MidiInput::new(CLIENT).map_err(midi_error)?;
@@ -71,14 +81,7 @@ impl MidirPort {
             .map(|p| input.port_name(p).unwrap_or_default())
             .collect();
         let in_port = &in_ports[find_port(&in_names, pattern)?];
-
-        let output = MidiOutput::new(CLIENT).map_err(midi_error)?;
-        let out_ports = output.ports();
-        let out_names: Vec<String> = out_ports
-            .iter()
-            .map(|p| output.port_name(p).unwrap_or_default())
-            .collect();
-        let out_port = &out_ports[find_port(&out_names, pattern)?];
+        let output = connect_output(pattern)?;
 
         let (tx, rx) = mpsc::channel();
         let input = input
@@ -91,12 +94,56 @@ impl MidirPort {
                 (),
             )
             .map_err(midi_error)?;
-        let output = output.connect(out_port, CLIENT).map_err(midi_error)?;
         Ok(MidirPort {
             output,
-            rx,
-            _input: input,
+            input: Some((rx, input)),
         })
+    }
+}
+
+fn output_names(output: &MidiOutput) -> (Vec<MidiOutputPort>, Vec<String>) {
+    let ports = output.ports();
+    let names = ports
+        .iter()
+        .map(|p| output.port_name(p).unwrap_or_default())
+        .collect();
+    (ports, names)
+}
+
+fn connect_output(pattern: &str) -> Result<MidiOutputConnection, OpenError> {
+    let output = MidiOutput::new(CLIENT).map_err(midi_error)?;
+    let (ports, names) = output_names(&output);
+    let port = &ports[find_port(&names, pattern)?];
+    output.connect(port, CLIENT).map_err(midi_error)
+}
+
+/// The system's MIDI ports, for a `Watcher`.
+pub struct MidirDevices {
+    output: MidiOutput,
+}
+
+impl MidirDevices {
+    pub fn new() -> Result<MidirDevices, OpenError> {
+        Ok(MidirDevices {
+            output: MidiOutput::new(CLIENT).map_err(midi_error)?,
+        })
+    }
+}
+
+impl Devices for MidirDevices {
+    type Port = MidirPort;
+
+    fn names(&mut self) -> Vec<String> {
+        output_names(&self.output).1
+    }
+
+    fn open(&mut self, pattern: &str, input: bool) -> Result<MidirPort, String> {
+        let port = if input {
+            MidirPort::open(pattern)
+        } else {
+            MidirPort::open_output(pattern)
+        };
+        port.map_err(|e| e.to_string())
     }
 }
 
@@ -108,7 +155,10 @@ impl MidiPort for MidirPort {
     }
 
     fn try_recv(&mut self) -> Result<Option<Vec<u8>>, MidiError> {
-        match self.rx.try_recv() {
+        let Some((rx, _)) = &self.input else {
+            return Ok(None);
+        };
+        match rx.try_recv() {
             Ok(message) => Ok(Some(message)),
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => Err(MidiError::Disconnected),

@@ -12,7 +12,7 @@ use crate::profile::Profile;
 use crate::scheduler::{Scheduler, Voice};
 use crate::settings::Settings;
 
-/// The program on the other end of the Launchpad, writing to a Launchpad port and an instrument port.
+/// The program on the other end of the Launchpad, writing to a Launchpad port and instrument ports.
 pub trait App {
     /// Handles every waiting Launchpad message.
     fn poll(&mut self) -> Result<(), MidiError>;
@@ -43,8 +43,6 @@ pub const SHIFT: Button = Button::CaptureMidi;
 pub const NOTE_LIT: LedColour = LedColour::Static(21);
 pub const SETTINGS_LIT: LedColour = LedColour::Static(21);
 pub const PARAMS_LIT: LedColour = LedColour::Static(21);
-/// Instrument ports a track can send to.
-pub const PORTS: usize = 1;
 /// Queued patterns switch in on bars of 4/4 counted from play.
 pub const BAR: Tick = 4 * PPQN;
 const CLOCK: u8 = 0xF8;
@@ -110,7 +108,8 @@ fn button_track(button: Button) -> Option<usize> {
 /// view, or tempo and swing on the global page.
 pub struct Sequencer<L: MidiPort, I: MidiPort> {
     launchpad: L,
-    instrument: I,
+    /// Instrument ports, in config order.
+    outputs: Vec<I>,
     scheduler: Scheduler,
     project: Project,
     transport: Transport,
@@ -144,11 +143,16 @@ pub struct Sequencer<L: MidiPort, I: MidiPort> {
 }
 
 impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
-    pub fn start(mut launchpad: L, instrument: I, project: Project) -> Result<Self, MidiError> {
-        launchpad.send(&Output::EnterProgrammerMode.encode())?;
+    /// Needs at least one output. Tracks sending to a port past the last output move to it.
+    pub fn start(launchpad: L, outputs: Vec<I>, mut project: Project) -> Result<Self, MidiError> {
+        assert!(!outputs.is_empty(), "no outputs");
+        for track in &mut project.tracks {
+            track.port = track.port.min(outputs.len() - 1);
+        }
         let mut sequencer = Sequencer {
             launchpad,
-            instrument,
+            profiles: vec![Profile::gr1(); outputs.len()],
+            outputs,
             scheduler: Scheduler::new(),
             reported: project.clone(),
             may_have_changed: false,
@@ -167,13 +171,57 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
             held_pattern: None,
             held_track: None,
             shown: HashMap::new(),
-            profiles: vec![Profile::gr1(); PORTS],
             cc_sent: HashMap::new(),
             rng: Rng::from_time(),
         };
-        sequencer.light(Control::Button(Button::Session), STOPPED)?;
-        sequencer.draw()?;
+        sequencer.relaunch()?;
         Ok(sequencer)
+    }
+
+    /// Puts a freshly connected Launchpad in programmer mode and lights every LED, as if
+    /// everything held was released.
+    fn relaunch(&mut self) -> Result<(), MidiError> {
+        self.launchpad.send(&Output::EnterProgrammerMode.encode())?;
+        self.shown.clear();
+        self.shift = false;
+        self.held_pattern = None;
+        self.held_track = None;
+        let track = &mut self.project.tracks[self.selected];
+        let port = track.port;
+        for (channel, pitch) in self.view.release_all(track) {
+            self.outputs[port].send(&[0x80 | channel, pitch, 0])?;
+        }
+        let session = match self.transport {
+            Transport::Stopped => STOPPED,
+            Transport::Starting | Transport::Playing { .. } => PLAYING,
+        };
+        self.light(Control::Button(Button::Session), session)?;
+        self.draw()
+    }
+
+    fn send_all(&mut self, byte: u8) -> Result<(), MidiError> {
+        for output in &mut self.outputs {
+            output.send(&[byte])?;
+        }
+        Ok(())
+    }
+
+    fn handle_reconnects(&mut self) -> Result<(), MidiError> {
+        if self.launchpad.take_reconnected() {
+            self.relaunch()?;
+        }
+        for port in 0..self.outputs.len() {
+            if self.outputs[port].take_reconnected() {
+                self.reconnect_output(port);
+            }
+        }
+        Ok(())
+    }
+
+    /// A reconnected output has lost its notes and CC values.
+    fn reconnect_output(&mut self, port: usize) {
+        self.scheduler.forget_port(port);
+        self.cc_sent.retain(|&(p, _, _), _| p != port);
     }
 
     pub fn view(&self) -> &EditView {
@@ -245,7 +293,7 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
         let mut leds = match self.screen {
             Screen::Edit => self.view.leds(self.track(), hue, self.playhead()),
             Screen::Pattern => self.pattern_leds(),
-            Screen::Settings => self.settings.leds(self.track(), hue, PORTS),
+            Screen::Settings => self.settings.leds(self.track(), hue, self.outputs.len()),
             Screen::Params => {
                 let track = self.track();
                 self.params.leds(track, &self.profiles[track.port], hue)
@@ -403,7 +451,7 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
         self.cc_sent.insert(key, mapping.wire(value));
         let mut message = vec![0xB0 | track.channel];
         message.extend(mapping.data(value));
-        self.instrument.send(&message)
+        self.outputs[track.port].send(&message)
     }
 
     /// A Shift tap toggles the track's mute.
@@ -418,7 +466,7 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
         let muted = &mut self.project.tracks[track].muted;
         *muted = !*muted;
         if *muted {
-            self.scheduler.release_track(&mut self.instrument, track)?;
+            self.scheduler.release_track(&mut self.outputs, track)?;
         }
         Ok(())
     }
@@ -470,7 +518,7 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
             }
             Screen::Settings => {
                 if !self.shift {
-                    self.settings.press(track, pad, PORTS);
+                    self.settings.press(track, pad, self.outputs.len());
                 }
                 return Ok(());
             }
@@ -496,8 +544,7 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
                 .press_step(track, pad, step, self.elapsed, self.shift),
             Area::Key => {
                 if let Some(pitch) = self.view.press_key(track, pad, velocity) {
-                    self.instrument
-                        .send(&[0x90 | track.channel, pitch, velocity])?;
+                    self.outputs[track.port].send(&[0x90 | track.channel, pitch, velocity])?;
                 }
             }
         }
@@ -508,7 +555,7 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
         if self.view.is_key_pressed(pad) {
             let track = &mut self.project.tracks[self.selected];
             if let Some((channel, pitch)) = self.view.release_key(track, pad) {
-                self.instrument.send(&[0x80 | channel, pitch, 0])?;
+                self.outputs[track.port].send(&[0x80 | channel, pitch, 0])?;
             }
             return Ok(());
         }
@@ -544,8 +591,8 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
         self.position = None;
         self.cc_sent.clear();
         self.switch_queued();
-        self.instrument.send(&[STOP])?;
-        self.scheduler.all_notes_off(&mut self.instrument)?;
+        self.send_all(STOP)?;
+        self.scheduler.all_notes_off(&mut self.outputs)?;
         self.draw()
     }
 
@@ -576,16 +623,17 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
                 }
             }
             if message.len() > 1 {
-                self.instrument.send(&message)?;
+                self.outputs[track.port].send(&message)?;
             }
             for note in &step.notes {
                 let voice = Voice {
                     track: i,
+                    port: track.port,
                     channel: track.channel,
                     note: note.pitch,
                 };
                 self.scheduler.note(
-                    &mut self.instrument,
+                    &mut self.outputs,
                     now,
                     voice,
                     note.velocity,
@@ -642,6 +690,7 @@ fn is_arrow(button: Button) -> bool {
 
 impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
     fn poll(&mut self) -> Result<(), MidiError> {
+        self.handle_reconnects()?;
         while let Some(message) = self.launchpad.try_recv()? {
             self.may_have_changed = true;
             let input = Input::decode(&message);
@@ -718,12 +767,12 @@ impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
         self.elapsed += tick_duration(self.bpm());
         if now % TICKS_PER_CLOCK == 1 {
             if self.transport == Transport::Starting {
-                self.instrument.send(&[START])?;
+                self.send_all(START)?;
                 self.transport = Transport::Playing { started_at: now };
             }
-            self.instrument.send(&[CLOCK])?;
+            self.send_all(CLOCK)?;
         }
-        self.scheduler.release_due(&mut self.instrument, now)?;
+        self.scheduler.release_due(&mut self.outputs, now)?;
         if let Transport::Playing { started_at } = self.transport {
             let position = now - started_at;
             self.position = Some(position);
@@ -763,7 +812,7 @@ mod tests {
     use crate::edit_view::{ARROW, PLAYHEAD, PRESSED_KEY, SCALE_KEY, faint, held_step};
     use crate::launchpad::Output;
     use crate::midi_port::MemoryPort;
-    use crate::model::{Note, Scale, Step, StepLength};
+    use crate::model::{MAX_VALUE, Note, Scale, Step, StepLength};
     use crate::settings::Page;
     use crate::testing::{FakeClock, Frame, Harness, Sent, note, note_off, note_on};
 
@@ -1274,7 +1323,7 @@ mod tests {
         let (app_port, mut device) = MemoryPort::pair();
         let clock = FakeClock::new();
         let mut app =
-            Sequencer::start(app_port, clock.recording_port(), arpeggio_project()).unwrap();
+            Sequencer::start(app_port, vec![clock.recording_port()], arpeggio_project()).unwrap();
         let first = led_messages(&mut device);
         assert_eq!(
             first.iter().map(Vec::len).sum::<usize>(),
@@ -2456,5 +2505,93 @@ mod tests {
         assert_eq!(changed.tracks[0].pattern, 1);
         h.advance(BAR);
         assert_eq!(h.app.take_change(), None);
+    }
+
+    #[test]
+    fn each_track_plays_on_its_own_output_and_transport_goes_to_all() {
+        let mut project = arpeggio_project();
+        project.tracks[0].port = 1;
+        let mut h = Harness::with_outputs(project, 2);
+        h.session();
+        h.advance(25);
+        h.session();
+        assert!(h.outputs[0].notes().is_empty());
+        assert_eq!(h.outputs[1].notes()[0], (1, note_on(1, note("C3"), 100)));
+        for output in &h.outputs {
+            let sent = output.sent();
+            assert_eq!(sent[..2], [(1, vec![START]), (1, vec![CLOCK])]);
+            assert!(sent.contains(&(25, vec![STOP])));
+            let clocks = sent.iter().filter(|(_, m)| m == &[CLOCK]).count();
+            assert_eq!(clocks, 7);
+        }
+    }
+
+    #[test]
+    fn the_destination_page_has_a_pad_per_output() {
+        let mut h = Harness::with_outputs(arpeggio_project(), 3);
+        open_settings(&mut h);
+        h.tap_button(Button::Right);
+        h.tap_button(Button::Right);
+        assert_eq!(led(&h, 1, 3), dim(HUE));
+        assert_eq!(led(&h, 1, 4), OFF);
+        h.press(pad(1, 3));
+        assert_eq!(h.app.project().tracks[0].port, 2);
+        assert_eq!(led(&h, 1, 3), by_velocity(HUE, 127));
+        h.press(pad(1, 4));
+        assert_eq!(h.app.project().tracks[0].port, 2, "no 4th output");
+    }
+
+    #[test]
+    fn a_track_on_a_port_past_the_last_output_moves_to_the_last() {
+        let mut project = arpeggio_project();
+        project.tracks[0].port = 5;
+        let h = Harness::with_outputs(project, 2);
+        assert_eq!(h.app.project().tracks[0].port, 1);
+    }
+
+    #[test]
+    fn a_replugged_launchpad_is_redrawn_with_holds_released_and_playback_continues() {
+        let mut h = arpeggio();
+        h.session();
+        h.advance(1);
+        shift_down(&mut h);
+        h.press(pad(1, 1));
+        h.instrument.clear();
+        h.replug_launchpad();
+
+        let mut reference = arpeggio();
+        reference.session();
+        reference.advance(1);
+        reference.sync();
+        assert!(h.sim.is_programmer_mode());
+        assert_eq!(Frame::capture(&h.sim), Frame::capture(&reference.sim));
+        assert_eq!(h.instrument.notes(), vec![(1, note_off(1, note("C3")))]);
+
+        h.advance(24);
+        assert_eq!(ons(&h), vec![(25, note_on(1, note("E3"), 100))]);
+        h.tap_button(track_button(1));
+        assert_eq!(h.app.selected(), 1, "Shift was released");
+    }
+
+    #[test]
+    fn a_replugged_output_forgets_its_notes_and_resends_cc_values() {
+        let mut project = arpeggio_project();
+        project.tracks[0].base[Cc::Density as usize] = Some(MAX_VALUE);
+        let mut h = Harness::with(project);
+        h.session();
+        h.advance(10);
+        h.replug_output(0);
+        h.advance(15);
+        let sent = h.instrument.sent_without_clock();
+        assert_eq!(
+            sent,
+            [
+                (1, cc(1, 3, 127)),
+                (1, note_on(1, note("C3"), 100)),
+                (25, cc(1, 3, 127)),
+                (25, note_on(1, note("E3"), 100)),
+            ],
+            "no note-off for C3 after the replug"
+        );
     }
 }
