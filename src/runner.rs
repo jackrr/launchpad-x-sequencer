@@ -1,0 +1,158 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crate::app::App;
+use crate::clock::{RealClock, sleep_until};
+use crate::midi_port::MidiError;
+
+/// How often Launchpad input is handled between ticks.
+const POLL: Duration = Duration::from_millis(1);
+
+/// Runs an app on its own thread, driven by a `RealClock`.
+pub struct Runner {
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+    errors: Receiver<MidiError>,
+}
+
+impl Runner {
+    pub fn spawn<A: App + Send + 'static>(mut app: A, bpm: f64) -> Runner {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, errors) = mpsc::channel();
+        let thread = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut report = Reporter::new(tx);
+                let mut clock = RealClock::new(bpm);
+                while !stop.load(Ordering::Relaxed) {
+                    report.result(app.poll());
+                    clock.deliver_due(Instant::now(), &mut |t| report.result(app.tick(t)));
+                    let deadline = clock.next_deadline();
+                    if deadline <= Instant::now() + POLL {
+                        sleep_until(deadline);
+                    } else {
+                        std::thread::sleep(POLL);
+                    }
+                }
+                report.result(app.shutdown());
+            })
+        };
+        Runner {
+            stop,
+            thread,
+            errors,
+        }
+    }
+
+    /// Errors since the last call, repeats collapsed.
+    pub fn errors(&self) -> Vec<MidiError> {
+        self.errors.try_iter().collect()
+    }
+
+    /// Shuts the app down and returns any errors not yet collected.
+    pub fn stop(self) -> Vec<MidiError> {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.thread.join();
+        self.errors.try_iter().collect()
+    }
+}
+
+/// Forwards errors, dropping one identical to the last so a dead port doesn't flood.
+struct Reporter {
+    tx: Sender<MidiError>,
+    last: Option<MidiError>,
+}
+
+impl Reporter {
+    fn new(tx: Sender<MidiError>) -> Self {
+        Reporter { tx, last: None }
+    }
+
+    fn result(&mut self, result: Result<(), MidiError>) {
+        match result {
+            Ok(()) => {}
+            Err(e) if self.last.as_ref() == Some(&e) => {}
+            Err(e) => {
+                let _ = self.tx.send(e.clone());
+                self.last = Some(e);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::Tick;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Calls {
+        polls: usize,
+        ticks: Vec<Tick>,
+        shutdown: bool,
+    }
+
+    struct Probe {
+        calls: Arc<Mutex<Calls>>,
+        fail: bool,
+    }
+
+    impl App for Probe {
+        fn poll(&mut self) -> Result<(), MidiError> {
+            self.calls.lock().unwrap().polls += 1;
+            Ok(())
+        }
+
+        fn tick(&mut self, now: Tick) -> Result<(), MidiError> {
+            self.calls.lock().unwrap().ticks.push(now);
+            if self.fail {
+                Err(MidiError::Disconnected)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn shutdown(&mut self) -> Result<(), MidiError> {
+            self.calls.lock().unwrap().shutdown = true;
+            Ok(())
+        }
+    }
+
+    fn run(fail: bool, for_: Duration) -> (Calls, Vec<MidiError>) {
+        let calls = Arc::new(Mutex::new(Calls::default()));
+        let runner = Runner::spawn(
+            Probe {
+                calls: Arc::clone(&calls),
+                fail,
+            },
+            600.0,
+        );
+        std::thread::sleep(for_);
+        let mut errors = runner.errors();
+        errors.extend(runner.stop());
+        let calls = std::mem::take(&mut *calls.lock().unwrap());
+        (calls, errors)
+    }
+
+    #[test]
+    fn ticks_arrive_in_order_with_polls_between_and_shutdown_on_stop() {
+        let (calls, errors) = run(false, Duration::from_millis(100));
+        let n = calls.ticks.len() as Tick;
+        assert!((15..=30).contains(&n), "{n} ticks of ~4.2 ms in 100 ms");
+        assert_eq!(calls.ticks, (1..=n).collect::<Vec<_>>());
+        assert!(calls.polls > calls.ticks.len());
+        assert!(calls.shutdown);
+        assert!(errors.is_empty());
+    }
+
+    #[test]
+    fn repeated_errors_are_reported_once() {
+        let (calls, errors) = run(true, Duration::from_millis(50));
+        assert!(calls.ticks.len() > 2);
+        assert_eq!(errors, vec![MidiError::Disconnected]);
+    }
+}

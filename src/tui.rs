@@ -8,9 +8,8 @@ use ratatui::style::{Color, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Paragraph};
 
-use crate::app::App;
 use crate::launchpad::{Button, Control, LedColour};
-use crate::midi_port::{MemoryPort, MidiPort};
+use crate::midi_port::{MemoryPort, MidiError, MidiPort};
 use crate::palette;
 use crate::simulator::Simulator;
 
@@ -155,10 +154,9 @@ fn cell_rect(origin: (u16, u16), control: Control) -> Rect {
     )
 }
 
-/// An app, the simulator it drives (none with a real Launchpad), and its instrument output, without a terminal.
-pub struct Tui<A: App> {
+/// The simulator (none with a real Launchpad) and the instrument log, without a terminal. The app runs elsewhere.
+pub struct Tui {
     sim: Option<Simulator<MemoryPort>>,
-    app: A,
     instrument: MemoryPort,
     log: VecDeque<LogLine>,
     latched: HashSet<Control>,
@@ -166,41 +164,17 @@ pub struct Tui<A: App> {
     grid_origin: (u16, u16),
 }
 
-impl<A: App> Tui<A> {
-    /// `start` gets the app's Launchpad port and instrument port.
-    pub fn new<E: std::fmt::Display>(
-        start: impl FnOnce(MemoryPort, MemoryPort) -> Result<A, E>,
-    ) -> Result<Self, String> {
-        let (app_launchpad, device) = MemoryPort::pair();
-        Self::build(Some(Simulator::new(device)), app_launchpad, start)
-    }
-
-    /// Like `new`, but the app drives `launchpad` and there is no simulator.
-    pub fn with_launchpad<L, E: std::fmt::Display>(
-        launchpad: L,
-        start: impl FnOnce(L, MemoryPort) -> Result<A, E>,
-    ) -> Result<Self, String> {
-        Self::build(None, launchpad, start)
-    }
-
-    fn build<L, E: std::fmt::Display>(
-        sim: Option<Simulator<MemoryPort>>,
-        launchpad: L,
-        start: impl FnOnce(L, MemoryPort) -> Result<A, E>,
-    ) -> Result<Self, String> {
-        let (app_instrument, instrument) = MemoryPort::pair();
-        let app = start(launchpad, app_instrument).map_err(|e| e.to_string())?;
-        let mut tui = Tui {
+impl Tui {
+    /// `instrument` is the far end of the app's instrument port.
+    pub fn new(sim: Option<Simulator<MemoryPort>>, instrument: MemoryPort) -> Self {
+        Tui {
             sim,
-            app,
             instrument,
             log: VecDeque::new(),
             latched: HashSet::new(),
             clicked: None,
             grid_origin: (0, 0),
-        };
-        tui.step();
-        Ok(tui)
+        }
     }
 
     pub fn simulator(&self) -> Option<&Simulator<MemoryPort>> {
@@ -215,11 +189,8 @@ impl<A: App> Tui<A> {
         self.latched.contains(&control)
     }
 
-    /// Passes messages between the simulator and the app, and logs instrument output.
+    /// Applies the app's Launchpad output to the simulator, and logs instrument output.
     pub fn step(&mut self) {
-        if let Err(e) = self.app.poll() {
-            self.push(LogLine::Error(format!("app: {e}")));
-        }
         if let Some(Err(e)) = self.sim.as_mut().map(Simulator::poll) {
             self.push(LogLine::Error(e.to_string()));
         }
@@ -236,11 +207,8 @@ impl<A: App> Tui<A> {
         }
     }
 
-    pub fn shutdown(&mut self) {
-        if let Err(e) = self.app.shutdown() {
-            self.push(LogLine::Error(format!("app: {e}")));
-        }
-        self.step();
+    pub fn app_error(&mut self, e: MidiError) {
+        self.push(LogLine::Error(format!("app: {e}")));
     }
 
     fn push(&mut self, line: LogLine) {
@@ -396,9 +364,8 @@ impl<A: App> Tui<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::DemoApp;
+    use crate::app::{App, Sequencer};
     use crate::launchpad::{Output, Pad};
-    use crate::midi_port::MidiError;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::KeyModifiers;
@@ -407,10 +374,47 @@ mod tests {
         Pad::new(row, col).unwrap()
     }
 
-    type Demo = DemoApp<MemoryPort, MemoryPort>;
+    /// The app is polled by hand here; `Runner` does it in the real program.
+    struct Rig {
+        tui: Tui,
+        app: Sequencer<MemoryPort, MemoryPort>,
+    }
 
-    fn demo() -> Tui<Demo> {
-        Tui::new(DemoApp::start).unwrap()
+    impl Rig {
+        fn new(with_sim: bool) -> (Rig, Option<Simulator<MemoryPort>>) {
+            let (app_launchpad, device) = MemoryPort::pair();
+            let (app_instrument, instrument) = MemoryPort::pair();
+            let app = Sequencer::start(app_launchpad, app_instrument).unwrap();
+            let (sim, device) = if with_sim {
+                (Some(Simulator::new(device)), None)
+            } else {
+                (None, Some(Simulator::new(device)))
+            };
+            let mut rig = Rig {
+                tui: Tui::new(sim, instrument),
+                app,
+            };
+            rig.step();
+            (rig, device)
+        }
+
+        fn step(&mut self) {
+            self.app.poll().unwrap();
+            self.tui.step();
+        }
+
+        fn mouse(&mut self, event: MouseEvent) {
+            self.tui.mouse(event);
+            self.step();
+        }
+
+        fn sim(&self) -> &Simulator<MemoryPort> {
+            self.tui.simulator().unwrap()
+        }
+    }
+
+    fn demo() -> Rig {
+        Rig::new(true).0
     }
 
     fn click(kind: MouseEventKind, control: Control) -> MouseEvent {
@@ -435,7 +439,7 @@ mod tests {
         click(MouseEventKind::Down(MouseButton::Right), c)
     }
 
-    fn texts<A: App>(tui: &Tui<A>) -> Vec<String> {
+    fn texts(tui: &Tui) -> Vec<String> {
         tui.log().map(LogLine::text).collect()
     }
 
@@ -475,118 +479,108 @@ mod tests {
 
     #[test]
     fn left_click_presses_until_the_button_is_released() {
-        let mut tui = demo();
+        let mut rig = demo();
         let p = Control::Pad(pad(2, 3));
-        tui.mouse(left_down(p));
-        assert!(tui.simulator().unwrap().is_held(p));
-        assert_eq!(tui.simulator().unwrap().led(p), LedColour::Static(21));
-        tui.mouse(left_up(p));
-        assert!(!tui.simulator().unwrap().is_held(p));
-        assert_eq!(tui.simulator().unwrap().led(p), LedColour::Static(0));
+        rig.mouse(left_down(p));
+        assert!(rig.sim().is_held(p));
+        assert_eq!(rig.sim().led(p), LedColour::Static(21));
+        rig.mouse(left_up(p));
+        assert!(!rig.sim().is_held(p));
+        assert_eq!(rig.sim().led(p), LedColour::Static(0));
         assert_eq!(
-            texts(&tui),
+            texts(&rig.tui),
             vec!["90 2E 64  NoteOn ch1 A#1 v100", "80 2E 00  NoteOff ch1 A#1"]
         );
     }
 
     #[test]
     fn release_lands_on_the_clicked_control_after_dragging_away() {
-        let mut tui = demo();
+        let mut rig = demo();
         let p = Control::Pad(pad(1, 1));
-        tui.mouse(left_down(p));
-        tui.mouse(left_up(Control::Pad(pad(5, 5))));
-        assert!(!tui.simulator().unwrap().is_held(p));
+        rig.mouse(left_down(p));
+        rig.mouse(left_up(Control::Pad(pad(5, 5))));
+        assert!(!rig.sim().is_held(p));
     }
 
     #[test]
     fn right_click_latches_so_several_controls_can_be_held() {
-        let mut tui = demo();
+        let mut rig = demo();
         let shift = Control::Button(Button::CaptureMidi);
         let a = Control::Pad(pad(8, 1));
         let b = Control::Pad(pad(8, 2));
-        tui.mouse(right(shift));
-        tui.mouse(right(a));
-        tui.mouse(left_down(b));
+        rig.mouse(right(shift));
+        rig.mouse(right(a));
+        rig.mouse(left_down(b));
         for c in [shift, a, b] {
-            assert!(tui.simulator().unwrap().is_held(c), "{c:?}");
+            assert!(rig.sim().is_held(c), "{c:?}");
         }
-        assert!(tui.is_latched(a) && !tui.is_latched(b));
-        tui.mouse(left_up(b));
-        tui.mouse(right(a));
-        assert!(!tui.simulator().unwrap().is_held(a));
-        assert!(tui.simulator().unwrap().is_held(shift));
+        assert!(rig.tui.is_latched(a) && !rig.tui.is_latched(b));
+        rig.mouse(left_up(b));
+        rig.mouse(right(a));
+        assert!(!rig.sim().is_held(a));
+        assert!(rig.sim().is_held(shift));
     }
 
     #[test]
     fn left_click_on_a_latched_control_does_nothing() {
-        let mut tui = demo();
+        let mut rig = demo();
         let a = Control::Pad(pad(1, 1));
-        tui.mouse(right(a));
-        tui.mouse(left_down(a));
-        tui.mouse(left_up(a));
-        assert!(tui.simulator().unwrap().is_held(a));
+        rig.mouse(right(a));
+        rig.mouse(left_down(a));
+        rig.mouse(left_up(a));
+        assert!(rig.sim().is_held(a));
     }
 
     #[test]
     fn logo_and_border_ignore_clicks() {
-        let mut tui = demo();
-        tui.mouse(left_down(Control::Logo));
-        tui.mouse(right(Control::Logo));
-        tui.mouse(MouseEvent {
+        let mut rig = demo();
+        rig.mouse(left_down(Control::Logo));
+        rig.mouse(right(Control::Logo));
+        rig.mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 0,
             row: 0,
             modifiers: KeyModifiers::NONE,
         });
-        assert!(Control::all().all(|c| !tui.simulator().unwrap().is_held(c)));
-        assert!(texts(&tui).is_empty());
+        assert!(Control::all().all(|c| !rig.sim().is_held(c)));
+        assert!(texts(&rig.tui).is_empty());
     }
 
     #[test]
-    fn shutdown_returns_to_live_mode() {
-        let mut tui = demo();
-        assert!(tui.simulator().unwrap().is_programmer_mode());
-        tui.shutdown();
-        assert!(!tui.simulator().unwrap().is_programmer_mode());
+    fn app_errors_are_logged() {
+        let mut rig = demo();
+        rig.tui.app_error(MidiError::Disconnected);
+        assert_eq!(texts(&rig.tui), vec!["! app: MIDI port disconnected"]);
     }
 
+    /// A Tui over ports already holding `script`: (to Launchpad?, message).
     struct Scripted {
-        launchpad: MemoryPort,
-        instrument: MemoryPort,
-        script: Vec<(bool, Vec<u8>)>,
+        tui: Tui,
+        _app_ports: (MemoryPort, MemoryPort),
     }
 
-    impl App for Scripted {
-        fn poll(&mut self) -> Result<(), MidiError> {
-            for (to_launchpad, m) in self.script.drain(..) {
-                if to_launchpad {
-                    self.launchpad.send(&m)?;
-                } else {
-                    self.instrument.send(&m)?;
-                }
-            }
-            Ok(())
+    fn scripted(script: Vec<(bool, Vec<u8>)>) -> Scripted {
+        let (mut launchpad, device) = MemoryPort::pair();
+        let (mut app_instrument, instrument) = MemoryPort::pair();
+        for (to_launchpad, m) in script {
+            let port = if to_launchpad {
+                &mut launchpad
+            } else {
+                &mut app_instrument
+            };
+            port.send(&m).unwrap();
         }
-
-        fn shutdown(&mut self) -> Result<(), MidiError> {
-            Ok(())
+        let mut tui = Tui::new(Some(Simulator::new(device)), instrument);
+        tui.step();
+        Scripted {
+            tui,
+            _app_ports: (launchpad, app_instrument),
         }
-    }
-
-    fn scripted(script: Vec<(bool, Vec<u8>)>) -> Tui<Scripted> {
-        Tui::new(|launchpad, instrument| {
-            Ok::<_, String>(Scripted {
-                launchpad,
-                instrument,
-                script,
-            })
-        })
-        .unwrap()
     }
 
     #[test]
     fn log_hides_clock_and_shows_simulator_errors() {
-        let tui = scripted(vec![
+        let s = scripted(vec![
             (false, vec![0xF8]),
             (false, vec![0xFA]),
             (false, vec![0xB3, 7, 100]),
@@ -594,7 +588,7 @@ mod tests {
             (true, vec![0x90, 11, 5]),
         ]);
         assert_eq!(
-            texts(&tui),
+            texts(&s.tui),
             vec![
                 "! Launchpad not in programmer mode for [90, 0B, 05]".to_string(),
                 "FA".to_string(),
@@ -608,10 +602,10 @@ mod tests {
         let script = (0..LOG_CAPACITY + 5)
             .map(|i| (false, vec![0xB0, 1, (i % 128) as u8]))
             .collect();
-        let tui = scripted(script);
-        assert_eq!(tui.log().count(), LOG_CAPACITY);
+        let s = scripted(script);
+        assert_eq!(s.tui.log().count(), LOG_CAPACITY);
         assert_eq!(
-            tui.log().last(),
+            s.tui.log().last(),
             Some(&LogLine::Midi(vec![
                 0xB0,
                 1,
@@ -646,7 +640,7 @@ mod tests {
         assert!(led_rgb(pulse, BEAT * 2 - Duration::from_millis(1)).0 > 250);
     }
 
-    fn draw<A: App>(tui: &mut Tui<A>) -> ratatui::buffer::Buffer {
+    fn draw(tui: &mut Tui) -> ratatui::buffer::Buffer {
         let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
         terminal.draw(|f| tui.render(f, Duration::ZERO)).unwrap();
         terminal.backend().buffer().clone()
@@ -654,15 +648,15 @@ mod tests {
 
     #[test]
     fn render_paints_leds_markers_and_log() {
-        let mut tui = scripted(vec![
+        let mut s = scripted(vec![
             (true, Output::EnterProgrammerMode.encode()),
             (true, vec![0x90, 11, 5]),
             (false, vec![0x90, 60, 100]),
         ]);
         let shift = Control::Button(Button::CaptureMidi);
-        draw(&mut tui);
-        tui.mouse(right(shift));
-        let buffer = draw(&mut tui);
+        draw(&mut s.tui);
+        s.tui.mouse(right(shift));
+        let buffer = draw(&mut s.tui);
 
         let red = cell_rect((0, 0), Control::Pad(pad(1, 1)));
         let (r, g, b) = palette::rgb(5);
@@ -695,48 +689,39 @@ mod tests {
             .join("\n")
     }
 
-    fn real() -> (Tui<Demo>, Simulator<MemoryPort>) {
-        let (app_launchpad, device) = MemoryPort::pair();
-        let tui = Tui::with_launchpad(app_launchpad, DemoApp::start).unwrap();
-        (tui, Simulator::new(device))
+    fn real() -> (Rig, Simulator<MemoryPort>) {
+        let (rig, device) = Rig::new(false);
+        (rig, device.unwrap())
     }
 
     #[test]
-    fn real_launchpad_lights_pressed_pads_and_logs_notes() {
-        let (mut tui, mut device) = real();
-        assert!(tui.simulator().is_none());
+    fn real_launchpad_logs_notes_without_a_simulator() {
+        let (mut rig, mut device) = real();
+        assert!(rig.tui.simulator().is_none());
         device.poll().unwrap();
         assert!(device.is_programmer_mode());
 
         let p = pad(1, 1);
         device.press(p, 90).unwrap();
-        tui.step();
-        device.poll().unwrap();
-        assert_eq!(device.led(Control::Pad(p)), LedColour::Static(21));
+        rig.step();
         device.release(p).unwrap();
-        tui.step();
-        device.poll().unwrap();
-        assert_eq!(device.led(Control::Pad(p)), LedColour::Static(0));
+        rig.step();
         assert_eq!(
-            texts(&tui),
+            texts(&rig.tui),
             vec!["90 24 64  NoteOn ch1 C1 v100", "80 24 00  NoteOff ch1 C1"]
         );
-
-        tui.shutdown();
-        device.poll().unwrap();
-        assert!(!device.is_programmer_mode());
     }
 
     #[test]
     fn real_launchpad_shows_only_the_log_and_ignores_clicks() {
-        let (mut tui, mut device) = real();
+        let (mut rig, mut device) = real();
         device.poll().unwrap();
-        tui.mouse(left_down(Control::Pad(pad(1, 1))));
+        rig.mouse(left_down(Control::Pad(pad(1, 1))));
         device.press(pad(2, 1), 100).unwrap();
-        tui.step();
-        assert_eq!(texts(&tui), vec!["90 2C 64  NoteOn ch1 G#1 v100"]);
+        rig.step();
+        assert_eq!(texts(&rig.tui), vec!["90 2C 64  NoteOn ch1 G#1 v100"]);
 
-        let screen = screen(&draw(&mut tui));
+        let screen = screen(&draw(&mut rig.tui));
         assert!(screen.contains("Instrument MIDI"));
         assert!(screen.contains("NoteOn ch1 G#1 v100"));
         assert!(screen.contains("real Launchpad  q: quit"));

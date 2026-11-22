@@ -4,6 +4,8 @@ pub mod launchpad;
 pub mod midi_port;
 pub mod midir_port;
 pub mod palette;
+pub mod runner;
+pub mod scheduler;
 pub mod simulator;
 pub mod testing;
 pub mod tui;

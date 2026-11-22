@@ -1,8 +1,11 @@
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use launchpad_sequencer::app::{App, DemoApp};
+use launchpad_sequencer::app::{BPM, Sequencer};
+use launchpad_sequencer::midi_port::{MemoryPort, MidiPort};
 use launchpad_sequencer::midir_port::{LAUNCHPAD_PORT, MidirPort};
+use launchpad_sequencer::runner::Runner;
+use launchpad_sequencer::simulator::Simulator;
 use launchpad_sequencer::tui::{Launchpad, Tui, parse_args};
 use ratatui::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
@@ -19,27 +22,41 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match launchpad {
-        Launchpad::Sim => run(Tui::new(DemoApp::start)),
-        Launchpad::Real => run(MidirPort::open(LAUNCHPAD_PORT)
+    let started = match launchpad {
+        Launchpad::Sim => {
+            let (app_launchpad, device) = MemoryPort::pair();
+            start(app_launchpad, Some(Simulator::new(device)))
+        }
+        Launchpad::Real => MidirPort::open(LAUNCHPAD_PORT)
             .map_err(|e| e.to_string())
-            .and_then(|port| Tui::with_launchpad(port, DemoApp::start))),
+            .and_then(|port| start(port, None)),
+    };
+    match started {
+        Ok((runner, tui)) => run(runner, tui),
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
     }
 }
 
-fn run<A: App>(tui: Result<Tui<A>, String>) -> ExitCode {
-    let mut tui = match tui {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
+fn start<L: MidiPort + Send + 'static>(
+    launchpad: L,
+    sim: Option<Simulator<MemoryPort>>,
+) -> Result<(Runner, Tui), String> {
+    let (app_instrument, instrument) = MemoryPort::pair();
+    let app = Sequencer::start(launchpad, app_instrument).map_err(|e| e.to_string())?;
+    Ok((Runner::spawn(app, BPM), Tui::new(sim, instrument)))
+}
 
+fn run(runner: Runner, mut tui: Tui) -> ExitCode {
     let mut terminal = ratatui::init();
     let result = execute!(std::io::stdout(), EnableMouseCapture).and_then(|_| {
         let start = Instant::now();
         loop {
+            for e in runner.errors() {
+                tui.app_error(e);
+            }
             tui.step();
             terminal.draw(|f| tui.render(f, start.elapsed()))?;
             if !event::poll(FRAME)? {
@@ -58,9 +75,12 @@ fn run<A: App>(tui: Result<Tui<A>, String>) -> ExitCode {
             }
         }
     });
-    tui.shutdown();
+    let shutdown_errors = runner.stop();
     let _ = execute!(std::io::stdout(), DisableMouseCapture);
     ratatui::restore();
+    for e in shutdown_errors {
+        eprintln!("app: {e}");
+    }
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
