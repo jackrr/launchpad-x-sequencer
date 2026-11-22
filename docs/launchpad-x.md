@@ -87,6 +87,8 @@ The project uses type 3 (RGB) for exact per-track hue and velocity brightness. P
 
 128 entries. Useful anchors: 0 off, 3 white, 5 red, 13 yellow, 21 green, 37 cyan/turquoise, 45 blue, 53 magenta. The full table is an image on p12. Render it with `nix shell nixpkgs#poppler-utils -c pdftoppm -f 12 -l 12 -png <pdf> out` if more are needed.
 
+`src/palette.rs` holds approximate RGB for all 128 entries, sampled from that image (the image draws entry 0 grey; the code uses black). The image's colours are brightened for print, so treat them as on-screen approximations, not the device's LED values.
+
 ## Configuration SysEx [p25–27]
 
 All take the header `F0 00 20 29 02 0C`. Sending the command with no arguments reads the value back.
