@@ -8,6 +8,7 @@ use launchpad_sequencer::app::{BPM, Sequencer};
 use launchpad_sequencer::clock::PPQN;
 use launchpad_sequencer::launchpad::{Button, Input};
 use launchpad_sequencer::midi_port::{MemoryPort, MidiError, MidiPort};
+use launchpad_sequencer::model::Project;
 use launchpad_sequencer::runner::Runner;
 
 /// Records when each clock byte is sent.
@@ -33,7 +34,8 @@ fn main() {
         .unwrap_or(30);
     let stamps = Arc::new(Mutex::new(Vec::new()));
     let (app_launchpad, mut device) = MemoryPort::pair();
-    let app = Sequencer::start(app_launchpad, Stamps(Arc::clone(&stamps))).unwrap();
+    let app =
+        Sequencer::start(app_launchpad, Stamps(Arc::clone(&stamps)), Project::demo()).unwrap();
     device
         .send(&Input::ButtonPressed(Button::Session).encode())
         .unwrap();

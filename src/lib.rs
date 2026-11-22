@@ -3,6 +3,7 @@ pub mod clock;
 pub mod launchpad;
 pub mod midi_port;
 pub mod midir_port;
+pub mod model;
 pub mod palette;
 pub mod runner;
 pub mod scheduler;

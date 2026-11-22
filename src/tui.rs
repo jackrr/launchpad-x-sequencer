@@ -366,6 +366,7 @@ mod tests {
     use super::*;
     use crate::app::{App, Sequencer};
     use crate::launchpad::{Output, Pad};
+    use crate::model::Project;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::KeyModifiers;
@@ -384,7 +385,7 @@ mod tests {
         fn new(with_sim: bool) -> (Rig, Option<Simulator<MemoryPort>>) {
             let (app_launchpad, device) = MemoryPort::pair();
             let (app_instrument, instrument) = MemoryPort::pair();
-            let app = Sequencer::start(app_launchpad, app_instrument).unwrap();
+            let app = Sequencer::start(app_launchpad, app_instrument, Project::demo()).unwrap();
             let (sim, device) = if with_sim {
                 (Some(Simulator::new(device)), None)
             } else {

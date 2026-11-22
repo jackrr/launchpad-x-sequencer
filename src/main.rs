@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use launchpad_sequencer::app::{BPM, Sequencer};
 use launchpad_sequencer::midi_port::{MemoryPort, MidiPort};
 use launchpad_sequencer::midir_port::{LAUNCHPAD_PORT, MidirPort};
+use launchpad_sequencer::model::Project;
 use launchpad_sequencer::runner::Runner;
 use launchpad_sequencer::simulator::Simulator;
 use launchpad_sequencer::tui::{Launchpad, Tui, parse_args};
@@ -45,7 +46,8 @@ fn start<L: MidiPort + Send + 'static>(
     sim: Option<Simulator<MemoryPort>>,
 ) -> Result<(Runner, Tui), String> {
     let (app_instrument, instrument) = MemoryPort::pair();
-    let app = Sequencer::start(launchpad, app_instrument).map_err(|e| e.to_string())?;
+    let app =
+        Sequencer::start(launchpad, app_instrument, Project::demo()).map_err(|e| e.to_string())?;
     Ok((Runner::spawn(app, BPM), Tui::new(sim, instrument)))
 }
 

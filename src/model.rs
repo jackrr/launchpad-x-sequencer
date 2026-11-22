@@ -1,0 +1,291 @@
+use crate::clock::Tick;
+
+pub const TRACKS: usize = 8;
+pub const PATTERNS: usize = 8;
+pub const MAX_STEPS: usize = 64;
+/// Note lengths are in 1/`UNITS_PER_STEP` of a step.
+pub const UNITS_PER_STEP: u16 = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Note {
+    pub pitch: u8,
+    pub velocity: u8,
+    /// In 1/`UNITS_PER_STEP` of a step.
+    pub length: u16,
+}
+
+impl Note {
+    /// A note one step long.
+    pub fn new(pitch: u8, velocity: u8) -> Note {
+        Note {
+            pitch,
+            velocity,
+            length: UNITS_PER_STEP,
+        }
+    }
+
+    /// Length in ticks, to the nearest tick and at least 1.
+    pub fn ticks(&self, step_length: StepLength) -> Tick {
+        let units = Tick::from(self.length) * step_length.ticks();
+        let per_step = Tick::from(UNITS_PER_STEP);
+        ((units + per_step / 2) / per_step).max(1)
+    }
+}
+
+/// Inactive steps keep their notes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Step {
+    pub active: bool,
+    pub notes: Vec<Note>,
+}
+
+impl Step {
+    pub fn with(notes: Vec<Note>) -> Step {
+        Step {
+            active: true,
+            notes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pattern {
+    pub steps: Vec<Step>,
+}
+
+impl Default for Pattern {
+    fn default() -> Self {
+        Pattern {
+            steps: vec![Step::default(); MAX_STEPS],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepLength {
+    ThirtySecondTriplet,
+    ThirtySecond,
+    SixteenthTriplet,
+    Sixteenth,
+    EighthTriplet,
+    Eighth,
+    QuarterTriplet,
+    Quarter,
+}
+
+impl StepLength {
+    pub fn ticks(self) -> Tick {
+        match self {
+            StepLength::ThirtySecondTriplet => 2,
+            StepLength::ThirtySecond => 3,
+            StepLength::SixteenthTriplet => 4,
+            StepLength::Sixteenth => 6,
+            StepLength::EighthTriplet => 8,
+            StepLength::Eighth => 12,
+            StepLength::QuarterTriplet => 16,
+            StepLength::Quarter => 24,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Track {
+    /// 0–15.
+    pub channel: u8,
+    /// 1–`MAX_STEPS`.
+    pub length: usize,
+    pub step_length: StepLength,
+    pub patterns: Vec<Pattern>,
+    /// Index into `patterns`.
+    pub pattern: usize,
+}
+
+impl Track {
+    pub fn new(channel: u8) -> Track {
+        Track {
+            channel,
+            length: 16,
+            step_length: StepLength::Sixteenth,
+            patterns: vec![Pattern::default(); PATTERNS],
+            pattern: 0,
+        }
+    }
+
+    pub fn current(&self) -> &Pattern {
+        &self.patterns[self.pattern]
+    }
+
+    /// The step playing at `position` ticks since play.
+    pub fn playhead(&self, position: Tick) -> usize {
+        (position / self.step_length.ticks()) as usize % self.length
+    }
+
+    /// The step starting exactly at `position`, if any.
+    pub fn step_starting(&self, position: Tick) -> Option<&Step> {
+        position
+            .is_multiple_of(self.step_length.ticks())
+            .then(|| &self.current().steps[self.playhead(position)])
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Project {
+    pub tracks: Vec<Track>,
+}
+
+impl Default for Project {
+    /// Track n on channel n.
+    fn default() -> Self {
+        Project {
+            tracks: (0..TRACKS as u8).map(Track::new).collect(),
+        }
+    }
+}
+
+impl Project {
+    /// Track 1 plays an 8-step C major arpeggio ending in a rest.
+    pub fn demo() -> Project {
+        let mut project = Project::default();
+        let track = &mut project.tracks[0];
+        track.length = 8;
+        for (step, pitch) in track.patterns[0].steps.iter_mut().zip(DEMO) {
+            *step = Step::with(vec![Note::new(pitch, 100)]);
+        }
+        project
+    }
+}
+
+/// C3 E3 G3 C4 G3 E3 C3; step 8 rests.
+const DEMO: [u8; 7] = [60, 64, 67, 72, 67, 64, 60];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_project_has_8_tracks_of_8_patterns_of_64_empty_steps() {
+        let project = Project::default();
+        assert_eq!(project.tracks.len(), 8);
+        for (i, track) in project.tracks.iter().enumerate() {
+            assert_eq!(track.channel as usize, i);
+            assert_eq!(track.patterns.len(), 8);
+            assert_eq!(track.pattern, 0);
+            for pattern in &track.patterns {
+                assert_eq!(pattern.steps.len(), 64);
+                assert!(pattern.steps.iter().all(|s| *s == Step::default()));
+            }
+        }
+    }
+
+    #[test]
+    fn tracks_default_to_16_sixteenth_steps() {
+        let track = Track::new(0);
+        assert_eq!(track.length, 16);
+        assert_eq!(track.step_length, StepLength::Sixteenth);
+    }
+
+    #[test]
+    fn steps_hold_several_notes_each_with_velocity_and_length() {
+        let step = Step::with(vec![
+            Note::new(60, 100),
+            Note {
+                pitch: 64,
+                velocity: 30,
+                length: 18,
+            },
+        ]);
+        assert!(step.active);
+        assert_eq!(step.notes[0].length, 6);
+        assert_eq!(step.notes[1].velocity, 30);
+    }
+
+    #[test]
+    fn step_lengths_span_1_32_triplet_to_1_4() {
+        use StepLength::*;
+        let ticks: Vec<_> = [
+            ThirtySecondTriplet,
+            ThirtySecond,
+            SixteenthTriplet,
+            Sixteenth,
+            EighthTriplet,
+            Eighth,
+            QuarterTriplet,
+            Quarter,
+        ]
+        .map(StepLength::ticks)
+        .into();
+        assert_eq!(ticks, vec![2, 3, 4, 6, 8, 12, 16, 24]);
+    }
+
+    #[test]
+    fn note_length_scales_with_step_length_rounding_to_a_tick() {
+        let one_step = Note::new(60, 100);
+        assert_eq!(one_step.ticks(StepLength::Sixteenth), 6);
+        assert_eq!(one_step.ticks(StepLength::Quarter), 24);
+        assert_eq!(one_step.ticks(StepLength::ThirtySecond), 3);
+        let note = |length| Note {
+            pitch: 60,
+            velocity: 100,
+            length,
+        };
+        assert_eq!(note(1).ticks(StepLength::Sixteenth), 1);
+        assert_eq!(note(13).ticks(StepLength::Eighth), 26);
+        assert_eq!(note(5).ticks(StepLength::SixteenthTriplet), 3, "3.33");
+        assert_eq!(note(1).ticks(StepLength::ThirtySecond), 1, "0.5 rounds up");
+        assert_eq!(note(0).ticks(StepLength::Quarter), 1, "never below 1");
+    }
+
+    #[test]
+    fn playhead_advances_each_step_and_wraps_at_track_length() {
+        let mut track = Track::new(0);
+        track.length = 8;
+        assert_eq!(track.playhead(0), 0);
+        assert_eq!(track.playhead(5), 0);
+        assert_eq!(track.playhead(6), 1);
+        assert_eq!(track.playhead(47), 7);
+        assert_eq!(track.playhead(48), 0);
+        track.step_length = StepLength::Eighth;
+        assert_eq!(track.playhead(47), 3);
+    }
+
+    #[test]
+    fn steps_start_only_on_step_boundaries() {
+        let project = Project::demo();
+        let track = &project.tracks[0];
+        assert_eq!(track.step_starting(0).unwrap().notes[0].pitch, 60);
+        assert!(track.step_starting(1).is_none());
+        assert_eq!(track.step_starting(18).unwrap().notes[0].pitch, 72);
+        assert_eq!(track.step_starting(48).unwrap().notes[0].pitch, 60);
+    }
+
+    #[test]
+    fn demo_is_a_c_major_arpeggio_with_a_rest_on_track_1_channel_1() {
+        let project = Project::demo();
+        let track = &project.tracks[0];
+        assert_eq!(track.channel, 0);
+        assert_eq!(track.length, 8);
+        let pitches: Vec<_> = track.current().steps[..8]
+            .iter()
+            .map(|s| s.notes.iter().map(|n| n.pitch).collect::<Vec<_>>())
+            .collect();
+        assert_eq!(
+            pitches,
+            vec![
+                vec![60],
+                vec![64],
+                vec![67],
+                vec![72],
+                vec![67],
+                vec![64],
+                vec![60],
+                vec![]
+            ]
+        );
+        assert!(!track.current().steps[7].active);
+        assert!(
+            project.tracks[1..]
+                .iter()
+                .all(|t| *t == Track::new(t.channel))
+        );
+    }
+}

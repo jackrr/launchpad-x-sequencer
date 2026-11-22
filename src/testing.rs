@@ -1,9 +1,11 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::app::{App, Sequencer};
 use crate::clock::{PPQN, Tick, Ticked};
-use crate::launchpad::{Control, LedColour, Pad};
-use crate::midi_port::{MidiError, MidiPort};
+use crate::launchpad::{Button, Control, LedColour, Pad};
+use crate::midi_port::{MemoryPort, MidiError, MidiPort};
+use crate::model::Project;
 use crate::simulator::Simulator;
 
 const REALTIME: [u8; 4] = [0xF8, 0xFA, 0xFB, 0xFC];
@@ -134,6 +136,78 @@ pub fn note(name: &str) -> u8 {
         .unwrap_or_else(|| panic!("note {name:?} out of range"))
 }
 
+/// A `Sequencer` wired to a `Simulator`, a `FakeClock` and a `RecordingPort` instrument.
+pub struct Harness {
+    pub sim: Simulator<MemoryPort>,
+    pub app: Sequencer<MemoryPort, RecordingPort>,
+    pub clock: FakeClock,
+    pub instrument: RecordingPort,
+}
+
+impl Harness {
+    /// Starts with `Project::demo()`.
+    pub fn new() -> Harness {
+        Harness::with(Project::demo())
+    }
+
+    pub fn with(project: Project) -> Harness {
+        let (app_launchpad, device) = MemoryPort::pair();
+        let clock = FakeClock::new();
+        let instrument = clock.recording_port();
+        let app = Sequencer::start(app_launchpad, instrument.clone(), project).unwrap();
+        let mut harness = Harness {
+            sim: Simulator::new(device),
+            app,
+            clock,
+            instrument,
+        };
+        harness.sync();
+        harness
+    }
+
+    /// The app handles waiting input, then the simulator takes the app's output.
+    pub fn sync(&mut self) {
+        self.app.poll().unwrap();
+        self.sim.poll().unwrap();
+    }
+
+    pub fn advance(&mut self, ticks: Tick) {
+        let app = &mut self.app;
+        self.clock.advance(ticks, &mut |t| app.tick(t).unwrap());
+    }
+
+    pub fn advance_beats(&mut self, beats: Tick) {
+        self.advance(beats * PPQN);
+    }
+
+    pub fn press(&mut self, pad: Pad) {
+        self.sim.press(pad, 127).unwrap();
+        self.sync();
+    }
+
+    pub fn release(&mut self, pad: Pad) {
+        self.sim.release(pad).unwrap();
+        self.sync();
+    }
+
+    pub fn tap_button(&mut self, button: Button) {
+        self.sim.press_button(button).unwrap();
+        self.sim.release_button(button).unwrap();
+        self.sync();
+    }
+
+    /// Taps Session: play or stop.
+    pub fn session(&mut self) {
+        self.tap_button(Button::Session);
+    }
+}
+
+impl Default for Harness {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// A snapshot of the simulator's LEDs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
@@ -186,8 +260,7 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::launchpad::{Button, Output};
-    use crate::midi_port::MemoryPort;
+    use crate::launchpad::Output;
 
     fn pad(row: u8, col: u8) -> Pad {
         Pad::new(row, col).unwrap()
