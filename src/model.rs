@@ -164,6 +164,18 @@ impl Track {
         }
     }
 
+    /// Takes `other`'s patterns and settings, keeping its own channel, mute and playing and
+    /// queued patterns.
+    pub fn copy_from(&mut self, other: &Track) {
+        *self = Track {
+            channel: self.channel,
+            pattern: self.pattern,
+            queued: self.queued,
+            muted: self.muted,
+            ..other.clone()
+        };
+    }
+
     /// Any step up to the track length holds notes, active or not.
     pub fn has_notes(&self, pattern: usize) -> bool {
         self.patterns[pattern].steps[..self.length]
@@ -351,6 +363,28 @@ mod tests {
         assert_eq!(track.queued, None);
         track.switch_queued();
         assert_eq!(track.pattern, 0);
+    }
+
+    #[test]
+    fn copying_a_track_keeps_the_targets_channel_mute_and_playing_patterns() {
+        let mut source = Project::demo().tracks[1].clone();
+        source.root = 7;
+        source.last_entered = vec![Note::new(50, 20)];
+        let mut target = Track::new(5);
+        target.muted = true;
+        target.pattern = 2;
+        target.queued = Some(3);
+        target.copy_from(&source);
+        assert_eq!(target.patterns, source.patterns);
+        assert_eq!(
+            (target.length, target.step_length, target.scale, target.root),
+            (6, StepLength::Eighth, Scale::Major, 7)
+        );
+        assert_eq!(target.last_entered, vec![Note::new(50, 20)]);
+        assert_eq!(
+            (target.channel, target.muted, target.pattern, target.queued),
+            (5, true, 2, Some(3))
+        );
     }
 
     #[test]

@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 
 use crate::clock::{PPQN, Tick};
-use crate::edit_view::{Area, EditView, HUES, INACTIVE_STEP, by_velocity, dim};
+use crate::edit_view::{
+    Area, EditView, HUES, INACTIVE_STEP, by_velocity, dim, held_step, tap_ticks,
+};
 use crate::launchpad::{Button, Control, Input, Led, LedColour, Output, Pad};
 use crate::midi_port::{MidiError, MidiPort};
-use crate::model::{Project, TRACKS, Track};
+use crate::model::{Pattern, Project, TRACKS, Track};
 use crate::scheduler::{Scheduler, Voice};
 
 /// The program on the other end of the Launchpad, writing to a Launchpad port and an instrument port.
@@ -45,6 +47,29 @@ enum Transport {
     },
 }
 
+/// A pattern or track held with Shift: tapping others copies it onto them.
+#[derive(Debug, Clone, Copy)]
+struct Source<T> {
+    item: T,
+    pressed_at: Tick,
+    /// Something else was pressed while it was held, so its release is not a tap.
+    used: bool,
+}
+
+impl<T> Source<T> {
+    fn new(item: T, now: Tick) -> Self {
+        Source {
+            item,
+            pressed_at: now,
+            used: false,
+        }
+    }
+
+    fn is_tap(&self, now: Tick) -> bool {
+        !self.used && now - self.pressed_at <= tap_ticks()
+    }
+}
+
 /// Track 1's button is at the top of the right column.
 pub fn track_button(track: usize) -> Button {
     Button::Scene((TRACKS - track) as u8)
@@ -73,6 +98,9 @@ pub struct Sequencer<L: MidiPort, I: MidiPort> {
     selected: usize,
     pattern_view: bool,
     shift: bool,
+    /// (pad, (track, pattern))
+    held_pattern: Option<(Pad, Source<(usize, usize)>)>,
+    held_track: Option<Source<usize>>,
     /// What each control was last sent.
     shown: HashMap<Control, LedColour>,
 }
@@ -92,6 +120,8 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
             selected: 0,
             pattern_view: false,
             shift: false,
+            held_pattern: None,
+            held_track: None,
             shown: HashMap::new(),
         };
         sequencer.light(Control::Button(Button::Session), STOPPED)?;
@@ -186,7 +216,12 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
     fn pattern_colour(&self, track: usize, pattern: usize) -> LedColour {
         let t = &self.project.tracks[track];
         let hue = HUES[track];
-        if t.pattern == pattern {
+        if self
+            .held_pattern
+            .is_some_and(|(_, s)| s.item == (track, pattern))
+        {
+            held_step(hue)
+        } else if t.pattern == pattern {
             by_velocity(hue, 127)
         } else if t.queued == Some(pattern) {
             queued(hue)
@@ -221,7 +256,9 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
 
     fn track_colour(&self, track: usize) -> LedColour {
         let selected = track == self.selected;
-        if self.project.tracks[track].muted {
+        if self.held_track.is_some_and(|s| s.item == track) {
+            held_step(HUES[track])
+        } else if self.project.tracks[track].muted {
             if selected { MUTED_SELECTED } else { MUTED }
         } else if self.scheduler.is_sounding(track) {
             SOUNDING
@@ -232,29 +269,86 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
         }
     }
 
-    fn press_track(&mut self, track: usize) -> Result<(), MidiError> {
-        if self.shift {
-            let muted = &mut self.project.tracks[track].muted;
-            *muted = !*muted;
-            if *muted {
-                self.scheduler.release_track(&mut self.instrument, track)?;
+    /// Copies a held source track onto `track`, or with Shift holds it, or else selects it.
+    fn press_track(&mut self, track: usize) {
+        if let Some(source) = &mut self.held_track {
+            source.used = true;
+            let from = self.project.tracks[source.item].clone();
+            self.project.tracks[track].copy_from(&from);
+            if track == self.selected {
+                self.view.select(&self.project.tracks[track]);
             }
+        } else if self.shift {
+            self.held_track = Some(Source::new(track, self.now));
         } else {
             self.selected = track;
             self.view.select(&self.project.tracks[track]);
         }
+    }
+
+    /// A Shift tap toggles the track's mute.
+    fn release_track(&mut self, track: usize) -> Result<(), MidiError> {
+        let Some(source) = self.held_track.filter(|s| s.item == track) else {
+            return Ok(());
+        };
+        self.held_track = None;
+        if !source.is_tap(self.now) {
+            return Ok(());
+        }
+        let muted = &mut self.project.tracks[track].muted;
+        *muted = !*muted;
+        if *muted {
+            self.scheduler.release_track(&mut self.instrument, track)?;
+        }
         Ok(())
+    }
+
+    /// Copies a held source pattern onto this one, or with Shift holds it, or else queues it.
+    fn press_pattern_pad(&mut self, pad: Pad) {
+        let (track, pattern) = pattern_at(pad);
+        if let Some((_, source)) = &mut self.held_pattern {
+            source.used = true;
+            let (from_track, from_pattern) = source.item;
+            let copied = self.project.tracks[from_track].patterns[from_pattern].clone();
+            self.project.tracks[track].patterns[pattern] = copied;
+        } else if self.shift {
+            self.held_pattern = Some((pad, Source::new((track, pattern), self.now)));
+        } else {
+            self.press_pattern(track, pattern);
+        }
+    }
+
+    /// Releasing the held source pattern clears it if a tap. False for other pads.
+    fn release_pattern_pad(&mut self, pad: Pad) -> bool {
+        let Some((_, source)) = self.held_pattern.filter(|(p, _)| *p == pad) else {
+            return false;
+        };
+        self.held_pattern = None;
+        if source.is_tap(self.now) {
+            let (track, pattern) = source.item;
+            self.project.tracks[track].patterns[pattern] = Pattern::default();
+        }
+        true
+    }
+
+    fn interrupt(&mut self) {
+        self.view.interrupt();
+        if let Some((_, source)) = &mut self.held_pattern {
+            source.used = true;
+        }
+        if let Some(source) = &mut self.held_track {
+            source.used = true;
+        }
     }
 
     fn press_pad(&mut self, pad: Pad, velocity: u8) -> Result<(), MidiError> {
         if self.pattern_view {
-            let (track, pattern) = pattern_at(pad);
-            self.press_pattern(track, pattern);
+            self.press_pattern_pad(pad);
             return Ok(());
         }
         let track = &mut self.project.tracks[self.selected];
         match self.view.area(pad) {
-            Area::Step(step) => self.view.press_step(track, pad, step, self.now),
+            Area::Step(step) => self.view.press_step(track, pad, step, self.now, self.shift),
             Area::Key => {
                 if let Some(pitch) = self.view.press_key(track, pad, velocity) {
                     self.instrument
@@ -269,7 +363,7 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
         if let Some((channel, pitch)) = self.view.release_key(pad) {
             return self.instrument.send(&[0x80 | channel, pitch, 0]);
         }
-        if self.pattern_view {
+        if self.release_pattern_pad(pad) || self.pattern_view {
             return Ok(());
         }
         if let Area::Step(_) = self.view.area(pad) {
@@ -353,7 +447,7 @@ impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
         while let Some(message) = self.launchpad.try_recv()? {
             let input = Input::decode(&message);
             if let Some(Input::ButtonPressed(_)) = input {
-                self.view.interrupt();
+                self.interrupt();
             }
             match input {
                 Some(Input::PadPressed { pad, velocity }) => self.press_pad(pad, velocity)?,
@@ -366,13 +460,13 @@ impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
                     }
                 }
                 Some(Input::ButtonPressed(button)) if button_track(button).is_some() => {
-                    self.press_track(button_track(button).unwrap())?;
+                    self.press_track(button_track(button).unwrap());
+                }
+                Some(Input::ButtonReleased(button)) if button_track(button).is_some() => {
+                    self.release_track(button_track(button).unwrap())?;
                 }
                 Some(Input::ButtonReleased(button))
-                    if button == Button::Session
-                        || button == Button::Note
-                        || is_arrow(button)
-                        || button_track(button).is_some() => {}
+                    if button == Button::Session || button == Button::Note || is_arrow(button) => {}
                 Some(Input::ButtonPressed(button)) => {
                     self.shift |= button == SHIFT;
                     self.light(Control::Button(button), HELD)?;
@@ -1288,6 +1382,146 @@ mod tests {
         h.tap_button(Button::Note);
         assert_eq!(step_row(&h)[0], by_velocity(HUE, 100));
         assert_eq!(h.app.view().held_step(), None);
+    }
+
+    fn shift_down(h: &mut Harness) {
+        h.sim.press_button(SHIFT).unwrap();
+        h.sync();
+    }
+
+    fn shift_up(h: &mut Harness) {
+        h.sim.release_button(SHIFT).unwrap();
+        h.sync();
+    }
+
+    fn press_button(h: &mut Harness, button: Button) {
+        h.sim.press_button(button).unwrap();
+        h.sync();
+    }
+
+    fn release_button(h: &mut Harness, button: Button) {
+        h.sim.release_button(button).unwrap();
+        h.sync();
+    }
+
+    #[test]
+    fn shift_tap_clears_a_step_and_shift_hold_copies_it_in_the_edit_view() {
+        let mut h = arpeggio();
+        shift_down(&mut h);
+        tap(&mut h, pad(8, 2));
+        shift_up(&mut h);
+        assert_eq!(h.app.project().tracks[0].edited().steps[1], Step::default());
+        assert_eq!(step_row(&h)[1], faint(HUE));
+        shift_down(&mut h);
+        h.press(pad(8, 4));
+        assert_eq!(led(&h, 8, 4), held_step(HUE));
+        shift_up(&mut h);
+        tap(&mut h, pad(8, 1));
+        tap(&mut h, pad(8, 8));
+        h.release(pad(8, 4));
+        let steps = &h.app.project().tracks[0].edited().steps;
+        assert_eq!(steps[0], Step::with(vec![Note::new(note("C4"), 100)]));
+        assert_eq!(steps[7], Step::with(vec![Note::new(note("C4"), 100)]));
+        assert_eq!(steps[3], Step::with(vec![Note::new(note("C4"), 100)]));
+    }
+
+    #[test]
+    fn shift_hold_a_pattern_and_tap_others_copies_it_across_tracks_without_queuing() {
+        let mut h = Harness::with(with_pattern_2(Project::demo()));
+        h.session();
+        h.advance(1);
+        h.tap_button(Button::Note);
+        shift_down(&mut h);
+        h.press(pad(8, 2));
+        assert_eq!(led(&h, 8, 2), held_step(HUES[0]));
+        shift_up(&mut h);
+        tap(&mut h, pad(6, 3));
+        tap(&mut h, pad(8, 4));
+        h.release(pad(8, 2));
+        let tracks = &h.app.project().tracks;
+        let source = tracks[0].patterns[1].clone();
+        assert_eq!(tracks[2].patterns[2], source, "track 3 pattern 3");
+        assert_eq!(tracks[0].patterns[3], source);
+        assert_eq!(tracks[0].patterns[1], source, "source kept");
+        assert_eq!(
+            tracks.iter().map(|t| t.queued).collect::<Vec<_>>(),
+            vec![None; 8]
+        );
+        assert_eq!(h.app.selected(), 0);
+        assert_eq!(led(&h, 6, 3), dim(HUES[2]));
+        assert_eq!(led(&h, 8, 2), dim(HUES[0]));
+    }
+
+    #[test]
+    fn shift_tap_a_pattern_clears_it_without_queuing_or_selecting() {
+        let mut h = Harness::new();
+        h.session();
+        h.advance(1);
+        h.tap_button(Button::Note);
+        shift_down(&mut h);
+        tap(&mut h, pad(7, 1));
+        shift_up(&mut h);
+        let track = &h.app.project().tracks[1];
+        assert_eq!(track.patterns[0], Pattern::default());
+        assert_eq!((track.pattern, track.queued), (0, None));
+        assert_eq!(h.app.selected(), 0);
+        h.instrument.clear();
+        h.advance(PPQN * 2);
+        assert!(ons(&h).iter().all(|(_, m)| m[0] == 0x90), "track 2 silent");
+    }
+
+    #[test]
+    fn a_slow_shift_release_on_a_pattern_or_track_does_nothing() {
+        let mut h = Harness::new();
+        h.tap_button(Button::Note);
+        shift_down(&mut h);
+        h.press(pad(8, 1));
+        h.advance(tap_ticks() + 1);
+        h.release(pad(8, 1));
+        press_button(&mut h, Button::Scene(7));
+        h.advance(tap_ticks() + 1);
+        release_button(&mut h, Button::Scene(7));
+        shift_up(&mut h);
+        assert_eq!(h.app.project().tracks[0], Project::demo().tracks[0]);
+        assert!(!h.app.project().tracks[1].muted);
+    }
+
+    #[test]
+    fn shift_hold_a_track_button_and_tap_others_copies_the_track_without_muting() {
+        let mut h = Harness::new();
+        shift_down(&mut h);
+        press_button(&mut h, Button::Scene(7));
+        assert_eq!(track_led(&h, 1), held_step(HUES[1]));
+        shift_up(&mut h);
+        h.tap_button(Button::Scene(5));
+        h.tap_button(Button::Scene(8));
+        release_button(&mut h, Button::Scene(7));
+        let tracks = &h.app.project().tracks;
+        let bass = Project::demo().tracks[1].clone();
+        for (target, channel) in [(3, 3), (0, 0)] {
+            assert_eq!(tracks[target].patterns, bass.patterns);
+            assert_eq!(tracks[target].length, 6);
+            assert_eq!(tracks[target].channel, channel);
+        }
+        assert!(tracks.iter().all(|t| !t.muted));
+        assert_eq!(h.app.selected(), 0, "copying does not select");
+        assert_eq!(track_led(&h, 1), dim(HUES[1]));
+        assert_eq!(led(&h, 8, 7), OFF, "track 1 now 6 steps");
+    }
+
+    #[test]
+    fn copying_onto_the_selected_track_moves_the_page_back() {
+        let mut project = Project::demo();
+        project.tracks[0].length = 64;
+        let mut h = Harness::with(project);
+        h.tap_button(Button::Right);
+        assert_eq!(h.app.view().page(), 1);
+        shift_down(&mut h);
+        press_button(&mut h, Button::Scene(7));
+        h.tap_button(Button::Scene(8));
+        release_button(&mut h, Button::Scene(7));
+        shift_up(&mut h);
+        assert_eq!(h.app.view().page(), 0);
     }
 
     #[test]
