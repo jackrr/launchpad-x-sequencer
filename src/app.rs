@@ -8,6 +8,7 @@ use crate::launchpad::{Button, Control, Input, Led, LedColour, Output, Pad};
 use crate::midi_port::{MidiError, MidiPort};
 use crate::model::{Pattern, Project, TRACKS, Track};
 use crate::scheduler::{Scheduler, Voice};
+use crate::settings::Settings;
 
 /// The program on the other end of the Launchpad, writing to a Launchpad port and an instrument port.
 pub trait App {
@@ -31,11 +32,21 @@ pub const MUTED_SELECTED: LedColour = LedColour::Rgb(60, 60, 60);
 pub const SHIFT: Button = Button::CaptureMidi;
 pub const BPM: f64 = 120.0;
 pub const NOTE_LIT: LedColour = LedColour::Static(21);
+pub const SETTINGS_LIT: LedColour = LedColour::Static(21);
+/// Instrument ports a track can send to.
+pub const PORTS: usize = 1;
 /// Queued patterns switch in on bars of 4/4 counted from play.
 pub const BAR: Tick = 4 * PPQN;
 const CLOCK: u8 = 0xF8;
 const START: u8 = 0xFA;
 const STOP: u8 = 0xFC;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Edit,
+    Pattern,
+    Settings,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Transport {
@@ -83,7 +94,8 @@ fn button_track(button: Button) -> Option<usize> {
 }
 
 /// Sends clock continuously, plays every unmuted track while Session is on, and shows the
-/// selected track in the edit view or every track's patterns in the pattern view.
+/// selected track in the edit view or settings pages, or every track's patterns in the pattern
+/// view.
 pub struct Sequencer<L: MidiPort, I: MidiPort> {
     launchpad: L,
     instrument: I,
@@ -96,7 +108,8 @@ pub struct Sequencer<L: MidiPort, I: MidiPort> {
     view: EditView,
     /// Index of the track in the edit view.
     selected: usize,
-    pattern_view: bool,
+    screen: Screen,
+    settings: Settings,
     shift: bool,
     /// (pad, (track, pattern))
     held_pattern: Option<(Pad, Source<(usize, usize)>)>,
@@ -118,7 +131,8 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
             now: 0,
             view: EditView::default(),
             selected: 0,
-            pattern_view: false,
+            screen: Screen::Edit,
+            settings: Settings::default(),
             shift: false,
             held_pattern: None,
             held_track: None,
@@ -141,8 +155,12 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
         self.selected
     }
 
-    pub fn is_pattern_view(&self) -> bool {
-        self.pattern_view
+    pub fn screen(&self) -> Screen {
+        self.screen
+    }
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
     }
 
     /// Ticks since play; 0 is step 1. `None` while stopped.
@@ -175,15 +193,20 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
     }
 
     fn draw(&mut self) -> Result<(), MidiError> {
-        let mut leds = if self.pattern_view {
-            self.pattern_leds()
-        } else {
-            self.view
-                .leds(self.track(), HUES[self.selected], self.playhead())
+        let hue = HUES[self.selected];
+        let mut leds = match self.screen {
+            Screen::Edit => self.view.leds(self.track(), hue, self.playhead()),
+            Screen::Pattern => self.pattern_leds(),
+            Screen::Settings => self.settings.leds(self.track(), hue, PORTS),
         };
+        let lit = |on: bool, colour| if on { colour } else { OFF };
         leds.push(Led {
             control: Control::Button(Button::Note),
-            colour: if self.pattern_view { NOTE_LIT } else { OFF },
+            colour: lit(self.screen == Screen::Pattern, NOTE_LIT),
+        });
+        leds.push(Led {
+            control: Control::Button(Button::Custom),
+            colour: lit(self.screen == Screen::Settings, SETTINGS_LIT),
         });
         leds.extend((0..TRACKS).map(|track| Led {
             control: Control::Button(track_button(track)),
@@ -232,8 +255,13 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
         }
     }
 
-    fn toggle_pattern_view(&mut self) {
-        self.pattern_view = !self.pattern_view;
+    /// Shows `screen`, or the edit view if it is already showing.
+    fn toggle(&mut self, screen: Screen) {
+        self.screen = if self.screen == screen {
+            Screen::Edit
+        } else {
+            screen
+        };
         self.view.select(&self.project.tracks[self.selected]);
     }
 
@@ -342,11 +370,20 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
     }
 
     fn press_pad(&mut self, pad: Pad, velocity: u8) -> Result<(), MidiError> {
-        if self.pattern_view {
-            self.press_pattern_pad(pad);
-            return Ok(());
-        }
         let track = &mut self.project.tracks[self.selected];
+        match self.screen {
+            Screen::Pattern => {
+                self.press_pattern_pad(pad);
+                return Ok(());
+            }
+            Screen::Settings => {
+                if !self.shift {
+                    self.settings.press(track, pad, PORTS);
+                }
+                return Ok(());
+            }
+            Screen::Edit => {}
+        }
         match self.view.area(pad) {
             Area::Step(step) => self.view.press_step(track, pad, step, self.now, self.shift),
             Area::Key => {
@@ -363,7 +400,7 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
         if let Some((channel, pitch)) = self.view.release_key(pad) {
             return self.instrument.send(&[0x80 | channel, pitch, 0]);
         }
-        if self.release_pattern_pad(pad) || self.pattern_view {
+        if self.release_pattern_pad(pad) || self.screen != Screen::Edit {
             return Ok(());
         }
         if let Area::Step(_) = self.view.area(pad) {
@@ -453,12 +490,19 @@ impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
                 Some(Input::PadPressed { pad, velocity }) => self.press_pad(pad, velocity)?,
                 Some(Input::PadReleased(pad)) => self.release_pad(pad)?,
                 Some(Input::ButtonPressed(Button::Session)) => self.play_or_stop()?,
-                Some(Input::ButtonPressed(Button::Note)) => self.toggle_pattern_view(),
-                Some(Input::ButtonPressed(button)) if is_arrow(button) => {
-                    if !self.pattern_view {
-                        self.view.arrow(&self.project.tracks[self.selected], button);
+                Some(Input::ButtonPressed(Button::Note)) => self.toggle(Screen::Pattern),
+                Some(Input::ButtonPressed(Button::Custom)) => {
+                    if self.shift {
+                        self.toggle(Screen::Settings);
                     }
                 }
+                Some(Input::ButtonPressed(button)) if is_arrow(button) => match self.screen {
+                    Screen::Edit => {
+                        self.view.arrow(&self.project.tracks[self.selected], button);
+                    }
+                    Screen::Settings => self.settings.arrow(button),
+                    Screen::Pattern => {}
+                },
                 Some(Input::ButtonPressed(button)) if button_track(button).is_some() => {
                     self.press_track(button_track(button).unwrap());
                 }
@@ -466,7 +510,8 @@ impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
                     self.release_track(button_track(button).unwrap())?;
                 }
                 Some(Input::ButtonReleased(button))
-                    if button == Button::Session || button == Button::Note || is_arrow(button) => {}
+                    if matches!(button, Button::Session | Button::Note | Button::Custom)
+                        || is_arrow(button) => {}
                 Some(Input::ButtonPressed(button)) => {
                     self.shift |= button == SHIFT;
                     self.light(Control::Button(button), HELD)?;
@@ -516,7 +561,8 @@ mod tests {
     use crate::edit_view::{PLAYHEAD, PRESSED_KEY, SCALE_KEY, faint, held_step, tap_ticks};
     use crate::launchpad::Output;
     use crate::midi_port::MemoryPort;
-    use crate::model::{Note, Step, StepLength};
+    use crate::model::{Note, Scale, Step, StepLength};
+    use crate::settings::Page;
     use crate::testing::{FakeClock, Frame, Harness, Sent, note, note_off, note_on};
 
     const SESSION: Control = Control::Button(Button::Session);
@@ -1018,7 +1064,7 @@ mod tests {
         let first = led_messages(&mut device);
         assert_eq!(
             first.iter().map(Vec::len).sum::<usize>(),
-            1 + 64 + 4 + 1 + 8
+            1 + 64 + 4 + 2 + 8
         );
         app.tick(1).unwrap();
         assert!(led_messages(&mut device).is_empty());
@@ -1212,7 +1258,7 @@ mod tests {
         let mut h = arpeggio();
         assert_eq!(h.sim.led(NOTE), OFF);
         h.tap_button(Button::Note);
-        assert!(h.app.is_pattern_view());
+        assert!((h.app.screen() == Screen::Pattern));
         assert_eq!(h.sim.led(NOTE), NOTE_LIT);
         for arrow in [Button::Up, Button::Down, Button::Left, Button::Right] {
             assert_eq!(h.sim.led(Control::Button(arrow)), OFF);
@@ -1220,7 +1266,7 @@ mod tests {
         h.tap_button(Button::Up);
         assert_eq!(h.app.view().octave(), 0, "arrows do nothing");
         h.tap_button(Button::Note);
-        assert!(!h.app.is_pattern_view());
+        assert!(!(h.app.screen() == Screen::Pattern));
         assert_eq!(h.sim.led(NOTE), OFF);
         assert_eq!(
             h.sim.led(Control::Button(Button::Up)),
@@ -1350,7 +1396,7 @@ mod tests {
         h.tap_button(Button::Note);
         h.tap_button(Button::Scene(6));
         assert_eq!(h.app.selected(), 2);
-        assert!(h.app.is_pattern_view());
+        assert!((h.app.screen() == Screen::Pattern));
         shift_tap(&mut h, Button::Scene(7));
         assert!(h.app.project().tracks[1].muted);
         assert_eq!(track_led(&h, 1), MUTED);
@@ -1535,5 +1581,182 @@ mod tests {
         h.sync();
         assert_eq!(h.sim.led(Control::Button(b)), OFF);
         assert!(h.instrument.sent().is_empty());
+    }
+
+    const CUSTOM: Control = Control::Button(Button::Custom);
+
+    fn open_settings(h: &mut Harness) {
+        shift_tap(h, Button::Custom);
+    }
+
+    #[test]
+    fn shift_custom_toggles_the_settings_pages_with_custom_lit_and_custom_alone_does_nothing() {
+        let mut h = arpeggio();
+        h.tap_button(Button::Custom);
+        assert_eq!(h.app.screen(), Screen::Edit);
+        assert_eq!(h.sim.led(CUSTOM), OFF);
+        open_settings(&mut h);
+        assert_eq!(h.app.screen(), Screen::Settings);
+        assert_eq!(h.sim.led(CUSTOM), SETTINGS_LIT);
+        assert_eq!(led(&h, 8, 7), dim(HUE), "length page");
+        assert_eq!(led(&h, 8, 8), by_velocity(HUE, 127), "step 8 of 8");
+        assert_eq!(led(&h, 7, 1), OFF);
+        open_settings(&mut h);
+        assert_eq!(h.app.screen(), Screen::Edit);
+        assert_eq!(h.sim.led(CUSTOM), OFF);
+        assert_eq!(step_row(&h)[0], by_velocity(HUE, 100));
+    }
+
+    #[test]
+    fn arrows_switch_settings_pages_and_reopening_returns_to_the_last_page() {
+        let mut h = arpeggio();
+        open_settings(&mut h);
+        h.tap_button(Button::Right);
+        h.tap_button(Button::Right);
+        h.tap_button(Button::Up);
+        assert_eq!(h.app.settings().page(), Page::Destination);
+        assert_eq!(h.app.view().octave(), 0, "↑ does nothing");
+        assert_eq!(h.sim.led(Control::Button(Button::Up)), OFF);
+        open_settings(&mut h);
+        h.tap_button(Button::Right);
+        assert_eq!(
+            h.app.view().page(),
+            0,
+            "→ pages steps again in the edit view"
+        );
+        open_settings(&mut h);
+        assert_eq!(h.app.settings().page(), Page::Destination);
+        assert_eq!(led(&h, 8, 1), by_velocity(HUE, 127), "channel 1");
+    }
+
+    #[test]
+    fn settings_pages_follow_the_selected_track_and_track_buttons_still_mute() {
+        let mut h = Harness::new();
+        open_settings(&mut h);
+        h.tap_button(Button::Scene(7));
+        assert_eq!(h.app.screen(), Screen::Settings);
+        assert_eq!(led(&h, 8, 6), by_velocity(HUES[1], 127), "track 2: 6 steps");
+        h.press(pad(8, 4));
+        assert_eq!(h.app.project().tracks[1].length, 4);
+        assert_eq!(h.app.project().tracks[0].length, 8);
+        shift_tap(&mut h, Button::Scene(6));
+        assert!(h.app.project().tracks[2].muted);
+    }
+
+    #[test]
+    fn note_goes_from_the_settings_pages_to_the_pattern_view_and_back_to_edit() {
+        let mut h = arpeggio();
+        open_settings(&mut h);
+        h.tap_button(Button::Note);
+        assert_eq!(h.app.screen(), Screen::Pattern);
+        assert_eq!(h.sim.led(CUSTOM), OFF);
+        assert_eq!(h.sim.led(NOTE), NOTE_LIT);
+        h.tap_button(Button::Note);
+        assert_eq!(h.app.screen(), Screen::Edit);
+    }
+
+    #[test]
+    fn shift_and_a_settings_pad_does_nothing() {
+        let mut h = arpeggio();
+        open_settings(&mut h);
+        shift_down(&mut h);
+        tap(&mut h, pad(8, 2));
+        shift_up(&mut h);
+        assert_eq!(h.app.project().tracks[0].length, 8);
+    }
+
+    #[test]
+    fn a_shorter_length_while_playing_applies_now_from_the_play_position() {
+        let mut h = arpeggio();
+        h.session();
+        h.advance(13);
+        open_settings(&mut h);
+        tap(&mut h, pad(8, 2));
+        assert_eq!(h.app.playhead(), Some(0), "position 12 in 2 steps");
+        assert_eq!(led(&h, 8, 2), by_velocity(HUE, 127));
+        h.instrument.clear();
+        h.advance(24);
+        let pitches: Vec<_> = ons(&h).into_iter().map(|(_, m)| m[1]).collect();
+        assert_eq!(pitches, ["E3", "C3", "E3", "C3"].map(note).to_vec());
+    }
+
+    #[test]
+    fn a_new_step_length_while_playing_applies_now() {
+        let mut h = arpeggio();
+        h.session();
+        h.advance(1);
+        open_settings(&mut h);
+        h.tap_button(Button::Right);
+        tap(&mut h, pad(8, 6));
+        assert_eq!(h.app.project().tracks[0].step_length, StepLength::Eighth);
+        h.instrument.clear();
+        h.advance(24);
+        assert_eq!(
+            ons(&h),
+            vec![
+                (13, note_on(1, note("E3"), 100)),
+                (25, note_on(1, note("G3"), 100))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_channel_while_playing_ends_sounding_notes_on_the_old_one() {
+        let mut h = arpeggio();
+        h.session();
+        h.advance(3);
+        open_settings(&mut h);
+        h.tap_button(Button::Right);
+        h.tap_button(Button::Right);
+        tap(&mut h, pad(8, 3));
+        assert_eq!(h.app.project().tracks[0].channel, 2);
+        assert_eq!(h.app.project().tracks[0].port, 0);
+        assert_eq!(led(&h, 1, 1), by_velocity(HUE, 127), "port 1");
+        assert_eq!(led(&h, 1, 2), OFF, "only one port");
+        h.instrument.clear();
+        h.advance(4);
+        assert_eq!(
+            h.instrument.notes(),
+            vec![
+                (7, note_off(1, note("C3"))),
+                (7, note_on(3, note("E3"), 100))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_scale_and_root_change_the_keyboard_but_not_the_steps() {
+        let mut h = arpeggio();
+        open_settings(&mut h);
+        for _ in 0..3 {
+            h.tap_button(Button::Right);
+        }
+        tap(&mut h, pad(8, 2));
+        tap(&mut h, pad(1, 6));
+        let track = &h.app.project().tracks[0];
+        assert_eq!((track.scale, track.root), (Scale::NaturalMinor, 9));
+        assert_eq!(track.patterns, arpeggio_project().tracks[0].patterns);
+        open_settings(&mut h);
+        h.press(pad(1, 3));
+        assert_eq!(h.instrument.notes(), vec![(0, note_on(1, note("C4"), 127))]);
+    }
+
+    #[test]
+    fn a_step_held_into_the_settings_pages_is_dropped_and_a_held_key_releases() {
+        let mut h = arpeggio();
+        h.press(pad(8, 1));
+        h.press(pad(1, 3));
+        open_settings(&mut h);
+        h.release(pad(1, 3));
+        h.release(pad(8, 1));
+        assert_eq!(h.app.view().held_step(), None);
+        assert_eq!(h.app.project().tracks[0].length, 8, "releases do not set");
+        assert_eq!(
+            h.instrument.notes(),
+            vec![
+                (0, note_on(1, note("E3"), 127)),
+                (0, note_off(1, note("E3")))
+            ]
+        );
     }
 }

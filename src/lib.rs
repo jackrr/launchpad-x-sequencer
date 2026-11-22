@@ -8,6 +8,7 @@ pub mod model;
 pub mod palette;
 pub mod runner;
 pub mod scheduler;
+pub mod settings;
 pub mod simulator;
 pub mod testing;
 pub mod tui;

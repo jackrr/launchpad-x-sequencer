@@ -10,8 +10,6 @@ const TAP_MS: f64 = 250.0;
 pub const STEPS_PER_PAGE: usize = 32;
 /// The bottom rows are keys, the rest steps.
 pub const KEY_ROWS: u8 = 4;
-/// Scale degrees between keyboard rows: a fourth.
-const ROW_DEGREES: usize = 3;
 /// Pitch of a C root at octave 3.
 const ROOT_PITCH: i16 = 60;
 
@@ -360,12 +358,12 @@ fn keys() -> impl Iterator<Item = Pad> {
     (1..=KEY_ROWS).flat_map(|row| (1..=8).map(move |col| Pad::new(row, col).unwrap()))
 }
 
-fn degree(pad: Pad) -> usize {
-    usize::from(pad.row() - 1) * ROW_DEGREES + usize::from(pad.col() - 1)
+fn degree(track: &Track, pad: Pad) -> usize {
+    usize::from(pad.row() - 1) * track.scale.row_degrees() + usize::from(pad.col() - 1)
 }
 
 fn is_root(track: &Track, pad: Pad) -> bool {
-    degree(pad).is_multiple_of(track.scale.intervals().len())
+    degree(track, pad).is_multiple_of(track.scale.intervals().len())
 }
 
 fn key_pitch(track: &Track, octave: i8, pad: Pad) -> Option<u8> {
@@ -373,7 +371,7 @@ fn key_pitch(track: &Track, octave: i8, pad: Pad) -> Option<u8> {
         return None;
     }
     let intervals = track.scale.intervals();
-    let degree = degree(pad);
+    let degree = degree(track, pad);
     let octaves = i16::from(octave) + (degree / intervals.len()) as i16;
     let pitch = ROOT_PITCH
         + i16::from(track.root)
@@ -385,7 +383,7 @@ fn key_pitch(track: &Track, octave: i8, pad: Pad) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Note, Step};
+    use crate::model::{Note, Scale, Step};
     use crate::testing::note;
 
     fn pad(row: u8, col: u8) -> Pad {
@@ -494,6 +492,28 @@ mod tests {
         track.root = 7;
         assert_eq!(view.pitch(&track, pad(1, 1)), Some(note("G3")));
         assert_eq!(view.pitch(&track, pad(1, 7)), Some(note("F#4")));
+    }
+
+    #[test]
+    fn keyboard_follows_the_track_scale_with_rows_about_a_fourth_apart() {
+        let view = EditView::default();
+        let mut track = Track::new(0);
+        let row = |track: &Track, r| -> Vec<u8> {
+            (1..=4)
+                .map(|c| view.pitch(track, pad(r, c)).unwrap())
+                .collect()
+        };
+        let names = |ns: &[&str]| -> Vec<u8> { ns.iter().map(|n| note(n)).collect() };
+        track.scale = Scale::MinorPentatonic;
+        track.root = 9;
+        assert_eq!(row(&track, 1), names(&["A3", "C4", "D4", "E4"]));
+        assert_eq!(row(&track, 2), names(&["D4", "E4", "G4", "A4"]));
+        track.scale = Scale::Chromatic;
+        track.root = 0;
+        assert_eq!(row(&track, 1), names(&["C3", "C#3", "D3", "D#3"]));
+        assert_eq!(row(&track, 2), names(&["F3", "F#3", "G3", "G#3"]));
+        let leds = view.leds(&track, HUES[0], None);
+        assert_eq!(pad_colour(&leds, 3, 3), dim(HUES[0]), "C4 is a root");
     }
 
     #[test]

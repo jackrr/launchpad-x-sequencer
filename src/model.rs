@@ -74,6 +74,18 @@ pub enum StepLength {
 }
 
 impl StepLength {
+    /// Shortest to longest.
+    pub const ALL: [StepLength; 8] = [
+        StepLength::ThirtySecondTriplet,
+        StepLength::ThirtySecond,
+        StepLength::SixteenthTriplet,
+        StepLength::Sixteenth,
+        StepLength::EighthTriplet,
+        StepLength::Eighth,
+        StepLength::QuarterTriplet,
+        StepLength::Quarter,
+    ];
+
     pub fn ticks(self) -> Tick {
         match self {
             StepLength::ThirtySecondTriplet => 2,
@@ -91,19 +103,73 @@ impl StepLength {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scale {
     Major,
+    NaturalMinor,
+    Dorian,
+    Phrygian,
+    Lydian,
+    Mixolydian,
+    Locrian,
+    HarmonicMinor,
+    MelodicMinor,
+    MajorPentatonic,
+    MinorPentatonic,
+    Blues,
+    WholeTone,
+    Chromatic,
 }
 
 impl Scale {
+    pub const ALL: [Scale; 14] = [
+        Scale::Major,
+        Scale::NaturalMinor,
+        Scale::Dorian,
+        Scale::Phrygian,
+        Scale::Lydian,
+        Scale::Mixolydian,
+        Scale::Locrian,
+        Scale::HarmonicMinor,
+        Scale::MelodicMinor,
+        Scale::MajorPentatonic,
+        Scale::MinorPentatonic,
+        Scale::Blues,
+        Scale::WholeTone,
+        Scale::Chromatic,
+    ];
+
     /// Semitones above the root of each degree in one octave.
     pub fn intervals(self) -> &'static [u8] {
         match self {
             Scale::Major => &[0, 2, 4, 5, 7, 9, 11],
+            Scale::NaturalMinor => &[0, 2, 3, 5, 7, 8, 10],
+            Scale::Dorian => &[0, 2, 3, 5, 7, 9, 10],
+            Scale::Phrygian => &[0, 1, 3, 5, 7, 8, 10],
+            Scale::Lydian => &[0, 2, 4, 6, 7, 9, 11],
+            Scale::Mixolydian => &[0, 2, 4, 5, 7, 9, 10],
+            Scale::Locrian => &[0, 1, 3, 5, 6, 8, 10],
+            Scale::HarmonicMinor => &[0, 2, 3, 5, 7, 8, 11],
+            Scale::MelodicMinor => &[0, 2, 3, 5, 7, 9, 11],
+            Scale::MajorPentatonic => &[0, 2, 4, 7, 9],
+            Scale::MinorPentatonic => &[0, 3, 5, 7, 10],
+            Scale::Blues => &[0, 3, 5, 6, 7, 10],
+            Scale::WholeTone => &[0, 2, 4, 6, 8, 10],
+            Scale::Chromatic => &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+        }
+    }
+
+    /// Degrees between keyboard rows: about a fourth.
+    pub fn row_degrees(self) -> usize {
+        match self.intervals().len() {
+            7 => 3,
+            12 => 5,
+            _ => 2,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Track {
+    /// Index into the instrument ports.
+    pub port: usize,
     /// 0–15.
     pub channel: u8,
     /// 1–`MAX_STEPS`.
@@ -126,6 +192,7 @@ pub struct Track {
 impl Track {
     pub fn new(channel: u8) -> Track {
         Track {
+            port: 0,
             channel,
             length: 16,
             step_length: StepLength::Sixteenth,
@@ -164,10 +231,11 @@ impl Track {
         }
     }
 
-    /// Takes `other`'s patterns and settings, keeping its own channel, mute and playing and
+    /// Takes `other`'s patterns and settings, keeping its own destination, mute and playing and
     /// queued patterns.
     pub fn copy_from(&mut self, other: &Track) {
         *self = Track {
+            port: self.port,
             channel: self.channel,
             pattern: self.pattern,
             queued: self.queued,
@@ -270,6 +338,30 @@ mod tests {
     }
 
     #[test]
+    fn every_scale_starts_on_the_root_and_rises_within_an_octave() {
+        for scale in Scale::ALL {
+            let i = scale.intervals();
+            assert_eq!(i[0], 0, "{scale:?}");
+            assert!(i.windows(2).all(|w| w[0] < w[1]), "{scale:?}");
+            assert!(*i.last().unwrap() < 12, "{scale:?}");
+        }
+        assert_eq!(Scale::Dorian.intervals(), &[0, 2, 3, 5, 7, 9, 10]);
+        assert_eq!(Scale::Blues.intervals(), &[0, 3, 5, 6, 7, 10]);
+    }
+
+    #[test]
+    fn keyboard_rows_are_about_a_fourth_apart_in_every_scale() {
+        for scale in Scale::ALL {
+            let semitones = scale.intervals()[scale.row_degrees()];
+            assert!((4..=6).contains(&semitones), "{scale:?}: {semitones}");
+        }
+        assert_eq!(Scale::Major.row_degrees(), 3);
+        assert_eq!(Scale::MinorPentatonic.row_degrees(), 2);
+        assert_eq!(Scale::WholeTone.row_degrees(), 2);
+        assert_eq!(Scale::Chromatic.row_degrees(), 5);
+    }
+
+    #[test]
     fn steps_hold_several_notes_each_with_velocity_and_length() {
         let step = Step::with(vec![
             Note::new(60, 100),
@@ -286,19 +378,7 @@ mod tests {
 
     #[test]
     fn step_lengths_span_1_32_triplet_to_1_4() {
-        use StepLength::*;
-        let ticks: Vec<_> = [
-            ThirtySecondTriplet,
-            ThirtySecond,
-            SixteenthTriplet,
-            Sixteenth,
-            EighthTriplet,
-            Eighth,
-            QuarterTriplet,
-            Quarter,
-        ]
-        .map(StepLength::ticks)
-        .into();
+        let ticks: Vec<_> = StepLength::ALL.map(StepLength::ticks).into();
         assert_eq!(ticks, vec![2, 3, 4, 6, 8, 12, 16, 24]);
     }
 
@@ -366,10 +446,11 @@ mod tests {
     }
 
     #[test]
-    fn copying_a_track_keeps_the_targets_channel_mute_and_playing_patterns() {
+    fn copying_a_track_keeps_the_targets_destination_mute_and_playing_patterns() {
         let mut source = Project::demo().tracks[1].clone();
         source.root = 7;
         source.last_entered = vec![Note::new(50, 20)];
+        source.port = 1;
         let mut target = Track::new(5);
         target.muted = true;
         target.pattern = 2;
@@ -382,8 +463,14 @@ mod tests {
         );
         assert_eq!(target.last_entered, vec![Note::new(50, 20)]);
         assert_eq!(
-            (target.channel, target.muted, target.pattern, target.queued),
-            (5, true, 2, Some(3))
+            (
+                target.port,
+                target.channel,
+                target.muted,
+                target.pattern,
+                target.queued
+            ),
+            (0, 5, true, 2, Some(3))
         );
     }
 
