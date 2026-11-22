@@ -88,6 +88,20 @@ impl StepLength {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scale {
+    Major,
+}
+
+impl Scale {
+    /// Semitones above the root of each degree in one octave.
+    pub fn intervals(self) -> &'static [u8] {
+        match self {
+            Scale::Major => &[0, 2, 4, 5, 7, 9, 11],
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Track {
     /// 0–15.
@@ -95,6 +109,9 @@ pub struct Track {
     /// 1–`MAX_STEPS`.
     pub length: usize,
     pub step_length: StepLength,
+    pub scale: Scale,
+    /// Pitch class 0–11; 0 is C.
+    pub root: u8,
     pub patterns: Vec<Pattern>,
     /// Index into `patterns`.
     pub pattern: usize,
@@ -106,6 +123,8 @@ impl Track {
             channel,
             length: 16,
             step_length: StepLength::Sixteenth,
+            scale: Scale::Major,
+            root: 0,
             patterns: vec![Pattern::default(); PATTERNS],
             pattern: 0,
         }
@@ -178,10 +197,17 @@ mod tests {
     }
 
     #[test]
-    fn tracks_default_to_16_sixteenth_steps() {
+    fn tracks_default_to_16_sixteenth_steps_in_c_major() {
         let track = Track::new(0);
         assert_eq!(track.length, 16);
         assert_eq!(track.step_length, StepLength::Sixteenth);
+        assert_eq!(track.scale, Scale::Major);
+        assert_eq!(track.root, 0);
+    }
+
+    #[test]
+    fn major_scale_intervals() {
+        assert_eq!(Scale::Major.intervals(), &[0, 2, 4, 5, 7, 9, 11]);
     }
 
     #[test]

@@ -1,4 +1,7 @@
+use std::collections::HashMap;
+
 use crate::clock::Tick;
+use crate::edit_view::{Area, EditView, HUES};
 use crate::launchpad::{Button, Control, Input, Led, LedColour, Output, Pad};
 use crate::midi_port::{MidiError, MidiPort};
 use crate::model::{Project, Track};
@@ -20,13 +23,7 @@ pub const HELD: LedColour = LedColour::Static(21);
 pub const OFF: LedColour = LedColour::Static(0);
 pub const PLAYING: LedColour = LedColour::Static(21);
 pub const STOPPED: LedColour = LedColour::Static(1);
-pub const STEP_ON: LedColour = LedColour::Static(23);
-pub const PLAYHEAD: LedColour = LedColour::Static(3);
 pub const BPM: f64 = 120.0;
-/// The pad row showing track 1's first 8 steps.
-pub const STEP_ROW: u8 = 8;
-const CHANNEL: u8 = 0;
-const VELOCITY: u8 = 100;
 const CLOCK: u8 = 0xF8;
 const START: u8 = 0xFA;
 const STOP: u8 = 0xFC;
@@ -41,7 +38,7 @@ enum Transport {
     },
 }
 
-/// Sends clock continuously, plays track 1 while Session is on, and plays held pads live.
+/// Sends clock continuously, plays track 1 while Session is on, and shows it in the edit view.
 pub struct Sequencer<L: MidiPort, I: MidiPort> {
     launchpad: L,
     instrument: I,
@@ -49,6 +46,9 @@ pub struct Sequencer<L: MidiPort, I: MidiPort> {
     project: Project,
     transport: Transport,
     position: Option<Tick>,
+    view: EditView,
+    /// What each control was last sent.
+    shown: HashMap<Control, LedColour>,
 }
 
 impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
@@ -61,10 +61,16 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
             project,
             transport: Transport::Stopped,
             position: None,
+            view: EditView::default(),
+            shown: HashMap::new(),
         };
         sequencer.light(Control::Button(Button::Session), STOPPED)?;
-        sequencer.draw_steps()?;
+        sequencer.draw()?;
         Ok(sequencer)
+    }
+
+    pub fn view(&self) -> &EditView {
+        &self.view
     }
 
     /// Ticks since play; 0 is step 1. `None` while stopped.
@@ -82,30 +88,50 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
     }
 
     fn light(&mut self, control: Control, colour: LedColour) -> Result<(), MidiError> {
-        self.launchpad
-            .send(&Output::Leds(vec![Led { control, colour }]).encode())
+        self.send_changed(vec![Led { control, colour }])
     }
 
-    fn draw_steps(&mut self) -> Result<(), MidiError> {
-        let playhead = self.playhead();
-        let leds = (0..8)
-            .map(|i| Led {
-                control: Control::Pad(Pad::new(STEP_ROW, i as u8 + 1).unwrap()),
-                colour: self.step_colour(i, playhead),
-            })
+    fn send_changed(&mut self, leds: Vec<Led>) -> Result<(), MidiError> {
+        let changed: Vec<Led> = leds
+            .into_iter()
+            .filter(|led| self.shown.insert(led.control, led.colour) != Some(led.colour))
             .collect();
-        self.launchpad.send(&Output::Leds(leds).encode())
+        if changed.is_empty() {
+            return Ok(());
+        }
+        self.launchpad.send(&Output::Leds(changed).encode())
     }
 
-    fn step_colour(&self, step: usize, playhead: Option<usize>) -> LedColour {
-        let track = self.track();
-        if playhead == Some(step) {
-            PLAYHEAD
-        } else if step < track.length && track.current().steps[step].active {
-            STEP_ON
-        } else {
-            OFF
+    fn draw(&mut self) -> Result<(), MidiError> {
+        let leds = self.view.leds(self.track(), HUES[0], self.playhead());
+        self.send_changed(leds)
+    }
+
+    fn press_pad(&mut self, pad: Pad, velocity: u8) -> Result<(), MidiError> {
+        match self.view.area(pad) {
+            Area::Step(step) => self.view.hold_step(pad, step),
+            Area::Key => {
+                let track = &self.project.tracks[0];
+                if let Some(pitch) = self.view.press_key(track, pad) {
+                    let channel = track.channel;
+                    self.instrument.send(&[0x90 | channel, pitch, velocity])?;
+                }
+            }
         }
+        Ok(())
+    }
+
+    fn release_pad(&mut self, pad: Pad) -> Result<(), MidiError> {
+        match self.view.area(pad) {
+            Area::Step(_) => self.view.release_step(pad),
+            Area::Key => {
+                if let Some(pitch) = self.view.release_key(pad) {
+                    let channel = self.track().channel;
+                    self.instrument.send(&[0x80 | channel, pitch, 0])?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn play_or_stop(&mut self) -> Result<(), MidiError> {
@@ -130,7 +156,7 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
         self.position = None;
         self.instrument.send(&[STOP])?;
         self.scheduler.all_notes_off(&mut self.instrument)?;
-        self.draw_steps()
+        self.draw()
     }
 
     fn play_step(&mut self, now: Tick, position: Tick) -> Result<(), MidiError> {
@@ -152,32 +178,30 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
     }
 }
 
-/// Pad (1, 1) is note 36, rising left to right then bottom to top.
-pub fn live_note(pad: Pad) -> u8 {
-    36 + 8 * (pad.row() - 1) + (pad.col() - 1)
+fn is_arrow(button: Button) -> bool {
+    matches!(
+        button,
+        Button::Up | Button::Down | Button::Left | Button::Right
+    )
 }
 
 impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
     fn poll(&mut self) -> Result<(), MidiError> {
         while let Some(message) = self.launchpad.try_recv()? {
             match Input::decode(&message) {
-                Some(Input::PadPressed { pad, .. } | Input::PadReleased(pad))
-                    if pad.row() == STEP_ROW => {}
-                Some(Input::PadPressed { pad, .. }) => {
-                    self.light(Control::Pad(pad), HELD)?;
-                    self.instrument
-                        .send(&[0x90 | CHANNEL, live_note(pad), VELOCITY])?;
-                }
-                Some(Input::PadReleased(pad)) => {
-                    self.light(Control::Pad(pad), OFF)?;
-                    self.instrument.send(&[0x80 | CHANNEL, live_note(pad), 0])?;
-                }
+                Some(Input::PadPressed { pad, velocity }) => self.press_pad(pad, velocity)?,
+                Some(Input::PadReleased(pad)) => self.release_pad(pad)?,
                 Some(Input::ButtonPressed(Button::Session)) => self.play_or_stop()?,
-                Some(Input::ButtonReleased(Button::Session)) => {}
+                Some(Input::ButtonPressed(button)) if is_arrow(button) => {
+                    self.view.arrow(&self.project.tracks[0], button);
+                }
+                Some(Input::ButtonReleased(button))
+                    if button == Button::Session || is_arrow(button) => {}
                 Some(Input::ButtonPressed(button)) => self.light(Control::Button(button), HELD)?,
                 Some(Input::ButtonReleased(button)) => self.light(Control::Button(button), OFF)?,
-                Some(Input::Aftertouch { .. }) | None => {}
+                Some(Input::Aftertouch { .. }) | None => continue,
             }
+            self.draw()?;
         }
         Ok(())
     }
@@ -195,7 +219,7 @@ impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
             self.position = Some(position);
             self.play_step(now, position)?;
             if self.playhead() != before {
-                self.draw_steps()?;
+                self.draw()?;
             }
         }
         Ok(())
@@ -213,20 +237,36 @@ impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
 mod tests {
     use super::*;
     use crate::clock::PPQN;
+    use crate::edit_view::{PLAYHEAD, PRESSED_KEY, SCALE_KEY, by_velocity, dim, faint, held_step};
+    use crate::launchpad::Output;
+    use crate::midi_port::MemoryPort;
     use crate::model::{Note, Step, StepLength};
-    use crate::testing::{Frame, Harness, note, note_off, note_on};
+    use crate::testing::{FakeClock, Frame, Harness, note, note_off, note_on};
 
     const SESSION: Control = Control::Button(Button::Session);
+    const HUE: u8 = HUES[0];
 
     fn pad(row: u8, col: u8) -> Pad {
         Pad::new(row, col).unwrap()
     }
 
+    fn led(h: &Harness, row: u8, col: u8) -> LedColour {
+        h.sim.led(Control::Pad(pad(row, col)))
+    }
+
     fn step_row(h: &Harness) -> Vec<LedColour> {
-        let frame = Frame::capture(&h.sim);
-        (1..=8)
-            .map(|col| frame.led(Control::Pad(pad(STEP_ROW, col))))
-            .collect()
+        (1..=8).map(|col| led(h, 8, col)).collect()
+    }
+
+    /// LEDs in each message waiting on `device`.
+    fn led_messages(device: &mut MemoryPort) -> Vec<Vec<Led>> {
+        let mut leds = Vec::new();
+        while let Some(m) = device.try_recv().unwrap() {
+            if let Some(Output::Leds(l)) = Output::decode(&m) {
+                leds.push(l);
+            }
+        }
+        leds
     }
 
     #[test]
@@ -372,8 +412,8 @@ mod tests {
     #[test]
     fn step_row_shows_active_steps_and_the_playhead() {
         let mut h = Harness::new();
-        let mut expected = vec![STEP_ON; 7];
-        expected.push(OFF);
+        let mut expected = vec![by_velocity(HUE, 100); 7];
+        expected.push(faint(HUE));
         assert_eq!(step_row(&h), expected, "stopped: no playhead");
         h.session();
         h.advance(7);
@@ -381,8 +421,15 @@ mod tests {
         expected[1] = PLAYHEAD;
         assert_eq!(step_row(&h), expected);
         h.session();
-        expected[1] = STEP_ON;
+        expected[1] = by_velocity(HUE, 100);
         assert_eq!(step_row(&h), expected, "stop clears the playhead");
+    }
+
+    #[test]
+    fn steps_past_the_track_length_are_unlit() {
+        let h = Harness::new();
+        assert_eq!(led(&h, 7, 1), OFF, "step 9 of 8");
+        assert_eq!(led(&h, 5, 8), OFF);
     }
 
     #[test]
@@ -468,39 +515,124 @@ mod tests {
     }
 
     #[test]
-    fn held_pads_light_and_play_a_note() {
-        let mut h = Harness::new();
-        let p = pad(1, 1);
-        h.press(p);
-        assert_eq!(h.sim.led(Control::Pad(p)), HELD);
+    fn keys_play_the_scale_live_with_the_pad_velocity_on_the_track_channel() {
+        let mut project = Project::demo();
+        project.tracks[0].channel = 2;
+        let mut h = Harness::with(project);
+        let p = pad(2, 3);
+        h.sim.press(p, 77).unwrap();
+        h.sync();
+        assert_eq!(h.sim.led(Control::Pad(p)), PRESSED_KEY);
         h.release(p);
-        assert_eq!(h.sim.led(Control::Pad(p)), OFF);
+        assert_eq!(h.sim.led(Control::Pad(p)), SCALE_KEY);
         assert_eq!(
             h.instrument.notes(),
             vec![
-                (0, note_on(1, note("C1"), 100)),
-                (0, note_off(1, note("C1")))
+                (0, note_on(3, note("A3"), 77)),
+                (0, note_off(3, note("A3")))
             ]
         );
     }
 
     #[test]
-    fn step_row_pads_do_nothing_yet() {
+    fn up_raises_the_keyboard_an_octave_and_a_held_key_releases_its_own_note() {
         let mut h = Harness::new();
-        let before = Frame::capture(&h.sim);
-        h.press(pad(STEP_ROW, 2));
-        assert_eq!(Frame::capture(&h.sim), before);
-        h.release(pad(STEP_ROW, 2));
-        assert_eq!(Frame::capture(&h.sim), before);
-        assert!(h.instrument.sent().is_empty());
+        h.press(pad(1, 1));
+        h.tap_button(Button::Up);
+        h.release(pad(1, 1));
+        h.press(pad(1, 1));
+        h.tap_button(Button::Down);
+        h.tap_button(Button::Down);
+        assert_eq!(h.app.view().octave(), -1);
+        assert_eq!(
+            h.instrument.notes(),
+            vec![
+                (0, note_on(1, note("C3"), 127)),
+                (0, note_off(1, note("C3"))),
+                (0, note_on(1, note("C4"), 127)),
+            ]
+        );
+        assert_eq!(
+            h.sim.led(Control::Button(Button::Up)),
+            crate::edit_view::ARROW
+        );
     }
 
     #[test]
-    fn notes_rise_across_then_up() {
-        assert_eq!(live_note(pad(1, 1)), 36);
-        assert_eq!(live_note(pad(1, 8)), 43);
-        assert_eq!(live_note(pad(2, 1)), 44);
-        assert_eq!(live_note(pad(7, 8)), 91);
+    fn right_pages_to_steps_33_to_64() {
+        let mut project = Project::demo();
+        let track = &mut project.tracks[0];
+        track.length = 40;
+        track.patterns[0].steps[32] = Step::with(vec![Note::new(60, 127)]);
+        let mut h = Harness::with(project);
+        assert_eq!(
+            h.sim.led(Control::Button(Button::Right)),
+            crate::edit_view::ARROW
+        );
+        assert_eq!(h.sim.led(Control::Button(Button::Left)), OFF);
+        h.tap_button(Button::Right);
+        assert_eq!(led(&h, 8, 1), by_velocity(HUE, 127), "step 33");
+        assert_eq!(led(&h, 8, 2), faint(HUE));
+        assert_eq!(led(&h, 7, 1), OFF, "step 41 of 40");
+        assert_eq!(h.sim.led(Control::Button(Button::Right)), OFF);
+        assert_eq!(
+            h.sim.led(Control::Button(Button::Left)),
+            crate::edit_view::ARROW
+        );
+        h.tap_button(Button::Left);
+        assert_eq!(step_row(&h)[0], by_velocity(HUE, 100));
+    }
+
+    #[test]
+    fn holding_a_step_flashes_it_and_lights_its_notes_without_playing() {
+        let mut h = Harness::new();
+        h.press(pad(8, 2));
+        assert_eq!(led(&h, 8, 2), held_step(HUE));
+        assert_eq!(led(&h, 1, 3), by_velocity(HUE, 100), "E3");
+        assert_eq!(led(&h, 1, 1), dim(HUE), "C3 is a root, not in the step");
+        assert!(h.instrument.sent().is_empty());
+        h.release(pad(8, 2));
+        assert_eq!(led(&h, 8, 2), by_velocity(HUE, 100));
+        assert_eq!(led(&h, 1, 3), SCALE_KEY);
+    }
+
+    #[test]
+    fn the_keyboard_lights_the_playing_step_in_white() {
+        let mut h = Harness::new();
+        h.session();
+        h.advance(7);
+        h.sim.poll().unwrap();
+        assert_eq!(led(&h, 1, 3), by_velocity(3, 100), "step 2 plays E3");
+        assert_eq!(led(&h, 1, 5), SCALE_KEY);
+        h.advance(6);
+        h.sim.poll().unwrap();
+        assert_eq!(led(&h, 1, 5), by_velocity(3, 100), "step 3 plays G3");
+        assert_eq!(led(&h, 1, 3), SCALE_KEY);
+    }
+
+    #[test]
+    fn only_changed_leds_are_sent() {
+        let (app_port, mut device) = MemoryPort::pair();
+        let clock = FakeClock::new();
+        let mut app = Sequencer::start(app_port, clock.recording_port(), Project::demo()).unwrap();
+        let first = led_messages(&mut device);
+        assert_eq!(first.iter().map(Vec::len).sum::<usize>(), 1 + 64 + 4);
+        app.tick(1).unwrap();
+        assert!(led_messages(&mut device).is_empty());
+        app.play_or_stop().unwrap();
+        led_messages(&mut device);
+        app.tick(2).unwrap();
+        let mut changed: Vec<_> = led_messages(&mut device)
+            .concat()
+            .into_iter()
+            .map(|l| l.control)
+            .collect();
+        changed.sort_by_key(|c| c.index());
+        assert_eq!(
+            changed,
+            vec![Control::Pad(pad(1, 1)), Control::Pad(pad(8, 1))],
+            "playhead onto step 1 and its C3 key"
+        );
     }
 
     #[test]

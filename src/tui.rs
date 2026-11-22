@@ -484,13 +484,13 @@ mod tests {
         let p = Control::Pad(pad(2, 3));
         rig.mouse(left_down(p));
         assert!(rig.sim().is_held(p));
-        assert_eq!(rig.sim().led(p), LedColour::Static(21));
+        assert_eq!(rig.sim().led(p), crate::edit_view::PRESSED_KEY);
         rig.mouse(left_up(p));
         assert!(!rig.sim().is_held(p));
-        assert_eq!(rig.sim().led(p), LedColour::Static(0));
+        assert_eq!(rig.sim().led(p), crate::edit_view::SCALE_KEY);
         assert_eq!(
             texts(&rig.tui),
-            vec!["90 2E 64  NoteOn ch1 A#1 v100", "80 2E 00  NoteOff ch1 A#1"]
+            vec!["90 45 64  NoteOn ch1 A3 v100", "80 45 00  NoteOff ch1 A3"]
         );
     }
 
@@ -709,7 +709,7 @@ mod tests {
         rig.step();
         assert_eq!(
             texts(&rig.tui),
-            vec!["90 24 64  NoteOn ch1 C1 v100", "80 24 00  NoteOff ch1 C1"]
+            vec!["90 3C 5A  NoteOn ch1 C3 v90", "80 3C 00  NoteOff ch1 C3"]
         );
     }
 
@@ -720,11 +720,11 @@ mod tests {
         rig.mouse(left_down(Control::Pad(pad(1, 1))));
         device.press(pad(2, 1), 100).unwrap();
         rig.step();
-        assert_eq!(texts(&rig.tui), vec!["90 2C 64  NoteOn ch1 G#1 v100"]);
+        assert_eq!(texts(&rig.tui), vec!["90 41 64  NoteOn ch1 F3 v100"]);
 
         let screen = screen(&draw(&mut rig.tui));
         assert!(screen.contains("Instrument MIDI"));
-        assert!(screen.contains("NoteOn ch1 G#1 v100"));
+        assert!(screen.contains("NoteOn ch1 F3 v100"));
         assert!(screen.contains("real Launchpad  q: quit"));
         assert!(!screen.contains("Launchpad X ("));
         assert!(!screen.contains("Cap"));
