@@ -254,6 +254,9 @@ impl Output {
         let &[status, index, value] = message else {
             return None;
         };
+        if value > 0x7F {
+            return None;
+        }
         let control = Control::from_index(index)?;
         let light = match status {
             NOTE_OFF => PaletteLight::Static(0),
@@ -280,7 +283,7 @@ fn decode_leds(mut specs: &[u8]) -> Option<Vec<Led>> {
         leds.push(Led { control, colour });
         specs = &rest[len..];
     }
-    specs.is_empty().then_some(leds)
+    (specs.is_empty() && leds.len() <= MAX_LEDS_PER_MESSAGE).then_some(leds)
 }
 
 fn sysex(command: u8, args: &[u8]) -> Vec<u8> {
@@ -293,9 +296,10 @@ fn sysex(command: u8, args: &[u8]) -> Vec<u8> {
 }
 
 fn sysex_body(message: &[u8]) -> Option<&[u8]> {
-    message
+    let body = message
         .strip_prefix(&SYSEX_HEADER)?
-        .strip_suffix(&[SYSEX_END])
+        .strip_suffix(&[SYSEX_END])?;
+    body.iter().all(|b| *b <= 0x7F).then_some(body)
 }
 
 fn data(byte: u8) -> u8 {
@@ -570,5 +574,18 @@ mod tests {
         );
         assert_eq!(Output::decode(&[0x93, 11, 5]), None);
         assert_eq!(Output::decode(&[0x90, 10, 5]), None);
+        assert_eq!(Output::decode(&[0x90, 11, 0x85]), None);
+        assert_eq!(led(&[0x00, 0x0B, 0x85]), None);
+    }
+
+    #[test]
+    fn led_sysex_with_more_than_81_specs_is_rejected() {
+        let mut bytes = SYSEX_HEADER.to_vec();
+        bytes.push(CMD_LEDS);
+        for _ in 0..=MAX_LEDS_PER_MESSAGE {
+            bytes.extend([0, 99, 5]);
+        }
+        bytes.push(SYSEX_END);
+        assert_eq!(Output::decode(&bytes), None);
     }
 }
