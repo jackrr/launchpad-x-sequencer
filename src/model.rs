@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+
 use crate::clock::{PPQN, Tick};
 
 pub const TRACKS: usize = 8;
@@ -6,7 +8,8 @@ pub const MAX_STEPS: usize = 64;
 /// Note lengths are in 1/`UNITS_PER_STEP` of a step.
 pub const UNITS_PER_STEP: u16 = 6;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Note {
     pub pitch: u8,
     pub velocity: u8,
@@ -99,7 +102,8 @@ impl Default for Pattern {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StepLength {
     ThirtySecondTriplet,
     ThirtySecond,
@@ -144,7 +148,8 @@ impl StepLength {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Scale {
     Major,
     NaturalMinor,

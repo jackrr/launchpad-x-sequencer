@@ -43,7 +43,7 @@ fn main() {
 
     // The clock starts a few µs after this, so lateness reads slightly high.
     let spawned = Instant::now();
-    let runner = Runner::spawn(app);
+    let runner = Runner::spawn(app, |_| {});
     std::thread::sleep(Duration::from_secs(seconds));
     runner.stop();
 

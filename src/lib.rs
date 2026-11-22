@@ -10,6 +10,7 @@ pub mod palette;
 pub mod params;
 pub mod profile;
 pub mod runner;
+pub mod save;
 pub mod scheduler;
 pub mod settings;
 pub mod simulator;

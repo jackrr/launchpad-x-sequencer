@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use crate::app::App;
 use crate::clock::{RealClock, sleep_until};
 use crate::midi_port::MidiError;
+use crate::model::Project;
 
 /// How often Launchpad input is handled between ticks.
 const POLL: Duration = Duration::from_millis(1);
@@ -19,8 +20,11 @@ pub struct Runner {
 }
 
 impl Runner {
-    /// Ticks follow the app's tempo, changes included.
-    pub fn spawn<A: App + Send + 'static>(mut app: A) -> Runner {
+    /// Ticks follow the app's tempo, changes included. Each project change goes to `on_change`.
+    pub fn spawn<A: App + Send + 'static>(
+        mut app: A,
+        mut on_change: impl FnMut(Project) + Send + 'static,
+    ) -> Runner {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, errors) = mpsc::channel();
         let thread = {
@@ -30,6 +34,9 @@ impl Runner {
                 let mut clock = RealClock::new(app.bpm());
                 while !stop.load(Ordering::Relaxed) {
                     report.result(app.poll());
+                    if let Some(project) = app.take_change() {
+                        on_change(project);
+                    }
                     if app.bpm() != clock.bpm() {
                         clock.set_bpm(app.bpm());
                     }
@@ -98,6 +105,7 @@ mod tests {
         polls: usize,
         ticks: Vec<Tick>,
         shutdown: bool,
+        changes: Vec<u16>,
     }
 
     struct Probe {
@@ -134,6 +142,18 @@ mod tests {
             self.calls.lock().unwrap().shutdown = true;
             Ok(())
         }
+
+        /// A change at the 3rd tick, with BPM 3.
+        fn take_change(&mut self) -> Option<Project> {
+            let mut calls = self.calls.lock().unwrap();
+            (calls.ticks.len() >= 3 && calls.changes.is_empty()).then(|| {
+                calls.changes.push(0);
+                Project {
+                    bpm: 3,
+                    ..Project::default()
+                }
+            })
+        }
     }
 
     fn run(
@@ -142,11 +162,18 @@ mod tests {
         for_: Duration,
     ) -> (Calls, Vec<MidiError>) {
         let calls = Arc::new(Mutex::new(Calls::default()));
-        let runner = Runner::spawn(Probe {
-            calls: Arc::clone(&calls),
-            fail,
-            tempo_change,
-        });
+        let on_change = {
+            let calls = Arc::clone(&calls);
+            move |p: Project| calls.lock().unwrap().changes.push(p.bpm)
+        };
+        let runner = Runner::spawn(
+            Probe {
+                calls: Arc::clone(&calls),
+                fail,
+                tempo_change,
+            },
+            on_change,
+        );
         std::thread::sleep(for_);
         let mut errors = runner.errors();
         errors.extend(runner.stop());
@@ -163,6 +190,7 @@ mod tests {
         assert!(calls.polls > calls.ticks.len());
         assert!(calls.shutdown);
         assert!(errors.is_empty());
+        assert_eq!(calls.changes, vec![0, 3], "taken once, then passed on");
     }
 
     #[test]

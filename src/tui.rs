@@ -1,4 +1,5 @@
 use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use ratatui::Frame;
@@ -34,12 +35,15 @@ pub struct Args {
     pub launchpad: Launchpad,
     /// The instrument profile's name.
     pub profile: String,
+    /// Where the project is saved; `None` for the default.
+    pub project: Option<PathBuf>,
 }
 
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut parsed = Args {
         launchpad: Launchpad::Sim,
         profile: "gr1".to_string(),
+        project: None,
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -53,6 +57,9 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String
             }
             "--profile" => {
                 parsed.profile = args.next().ok_or("--profile takes a profile name")?;
+            }
+            "--project" => {
+                parsed.project = Some(args.next().ok_or("--project takes a file path")?.into());
             }
             _ => return Err(format!("unknown argument {arg:?}")),
         }
@@ -248,6 +255,10 @@ impl Tui {
 
     pub fn app_error(&mut self, e: MidiError) {
         self.push(LogLine::Error(format!("app: {e}")));
+    }
+
+    pub fn save_error(&mut self, e: String) {
+        self.push(LogLine::Error(format!("save: {e}")));
     }
 
     fn push(&mut self, line: LogLine) {
@@ -498,10 +509,16 @@ mod tests {
             args(&["--profile", "generic", "--launchpad", "real"]),
             Ok(Args {
                 launchpad: Launchpad::Real,
-                profile: "generic".to_string()
+                profile: "generic".to_string(),
+                project: None,
             })
         );
         assert!(args(&["--profile"]).is_err());
+        assert_eq!(
+            args(&["--project", "song.toml"]).unwrap().project,
+            Some(PathBuf::from("song.toml"))
+        );
+        assert!(args(&["--project"]).is_err());
     }
 
     #[test]
@@ -600,7 +617,14 @@ mod tests {
     fn app_errors_are_logged() {
         let mut rig = demo();
         rig.tui.app_error(MidiError::Disconnected);
-        assert_eq!(texts(&rig.tui), vec!["! app: MIDI port disconnected"]);
+        rig.tui.save_error("project.toml: denied".to_string());
+        assert_eq!(
+            texts(&rig.tui),
+            vec![
+                "! app: MIDI port disconnected",
+                "! save: project.toml: denied"
+            ]
+        );
     }
 
     /// A Tui over ports already holding `script`: (to Launchpad?, message).

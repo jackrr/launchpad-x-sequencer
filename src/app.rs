@@ -25,6 +25,11 @@ pub trait App {
 
     /// Returns the Launchpad to live mode.
     fn shutdown(&mut self) -> Result<(), MidiError>;
+
+    /// The project, if it changed since the last call.
+    fn take_change(&mut self) -> Option<Project> {
+        None
+    }
 }
 
 pub const HELD: LedColour = LedColour::Static(21);
@@ -132,6 +137,10 @@ pub struct Sequencer<L: MidiPort, I: MidiPort> {
     /// What each (port, channel, CC) last put on the wire since play.
     cc_sent: HashMap<(usize, u8, Cc), u16>,
     rng: Rng,
+    /// The project as `take_change` last returned it.
+    reported: Project,
+    /// Something happened that may have changed the project.
+    may_have_changed: bool,
 }
 
 impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
@@ -141,6 +150,8 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
             launchpad,
             instrument,
             scheduler: Scheduler::new(),
+            reported: project.clone(),
+            may_have_changed: false,
             project,
             transport: Transport::Stopped,
             position: None,
@@ -326,6 +337,7 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
     }
 
     fn switch_queued(&mut self) {
+        self.may_have_changed = true;
         for track in &mut self.project.tracks {
             track.switch_queued();
         }
@@ -631,6 +643,7 @@ fn is_arrow(button: Button) -> bool {
 impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
     fn poll(&mut self) -> Result<(), MidiError> {
         while let Some(message) = self.launchpad.try_recv()? {
+            self.may_have_changed = true;
             let input = Input::decode(&message);
             if let Some(Input::ButtonPressed(_)) = input {
                 self.interrupt();
@@ -731,6 +744,15 @@ impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
             self.stop()?;
         }
         self.launchpad.send(&Output::ExitProgrammerMode.encode())
+    }
+
+    /// Compares projects only after input or a pattern switch.
+    fn take_change(&mut self) -> Option<Project> {
+        if !std::mem::take(&mut self.may_have_changed) || self.project == self.reported {
+            return None;
+        }
+        self.reported = self.project.clone();
+        Some(self.project.clone())
     }
 }
 
@@ -2404,5 +2426,35 @@ mod tests {
             !h.app.project().tracks[0].edited().steps[0].active,
             "240 ms taps"
         );
+    }
+
+    #[test]
+    fn a_changed_project_is_taken_once_and_unchanged_input_is_not_a_change() {
+        let mut h = Harness::with(with_pattern_2(arpeggio_project()));
+        assert_eq!(h.app.take_change(), None, "the loaded project");
+        tap(&mut h, pad(8, 8));
+        let changed = h.app.take_change().expect("step 8 entered");
+        assert!(changed.tracks[0].edited().steps[7].active);
+        assert_eq!(h.app.take_change(), None);
+        h.tap_button(Button::Note);
+        h.tap_button(Button::Note);
+        h.session();
+        h.advance(PPQN);
+        assert_eq!(h.app.take_change(), None, "views and play are not saved");
+    }
+
+    #[test]
+    fn a_queued_pattern_switching_in_at_the_bar_is_a_change() {
+        let mut h = Harness::with(with_pattern_2(arpeggio_project()));
+        h.session();
+        h.advance(1);
+        h.tap_button(Button::Note);
+        tap(&mut h, pad(8, 2));
+        h.app.take_change();
+        h.advance(BAR);
+        let changed = h.app.take_change().expect("pattern 2 playing");
+        assert_eq!(changed.tracks[0].pattern, 1);
+        h.advance(BAR);
+        assert_eq!(h.app.take_change(), None);
     }
 }
