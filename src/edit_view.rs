@@ -81,7 +81,8 @@ pub struct EditView {
     page: usize,
     octave: i8,
     held_steps: Vec<HeldStep>,
-    pressed_keys: Vec<(Pad, u8)>,
+    /// (pad, pitch, channel)
+    pressed_keys: Vec<(Pad, u8, u8)>,
 }
 
 impl EditView {
@@ -185,14 +186,21 @@ impl EditView {
             }
             set_note(&mut track.last_entered, pitch, velocity);
         }
-        self.pressed_keys.push((pad, pitch));
+        self.pressed_keys.push((pad, pitch, track.channel));
         Some(pitch)
     }
 
-    /// The pitch the key played when pressed.
-    pub fn release_key(&mut self, pad: Pad) -> Option<u8> {
-        let i = self.pressed_keys.iter().position(|(p, _)| *p == pad)?;
-        Some(self.pressed_keys.remove(i).1)
+    /// The channel and pitch the key played when pressed.
+    pub fn release_key(&mut self, pad: Pad) -> Option<(u8, u8)> {
+        let i = self.pressed_keys.iter().position(|(p, ..)| *p == pad)?;
+        let (_, pitch, channel) = self.pressed_keys.remove(i);
+        Some((channel, pitch))
+    }
+
+    /// Switches to editing `track`: held steps are dropped and the page moves back if needed.
+    pub fn select(&mut self, track: &Track) {
+        self.held_steps.clear();
+        self.page = self.page.min(pages(track).saturating_sub(1));
     }
 
     /// Handles ← → ↑ ↓; false for other buttons.
@@ -277,7 +285,7 @@ impl EditView {
                 .max()
         };
         let playing = playhead.filter(|p| track.current().steps[*p].active);
-        if self.pressed_keys.iter().any(|(_, p)| *p == pitch) {
+        if self.pressed_keys.iter().any(|(_, p, _)| *p == pitch) {
             PRESSED_KEY
         } else if let Some(velocity) = loudest(self.held_step()) {
             by_velocity(hue, velocity)
@@ -636,8 +644,40 @@ mod tests {
         assert_eq!(pad_colour(&leds, 1, 1), PRESSED_KEY);
         assert_eq!(pad_colour(&leds, 1, 8), dim(HUES[0]), "C4 not pressed");
         view.arrow(&track, Button::Up);
-        assert_eq!(view.release_key(pad(1, 1)), Some(note("C3")));
+        assert_eq!(view.release_key(pad(1, 1)), Some((0, note("C3"))));
         assert_eq!(view.release_key(pad(1, 1)), None);
+    }
+
+    #[test]
+    fn a_key_releases_on_the_channel_it_played_on() {
+        let mut view = EditView::default();
+        let mut first = Track::new(0);
+        view.press_key(&mut first, pad(1, 1), 100);
+        view.select(&Track::new(5));
+        assert_eq!(view.release_key(pad(1, 1)), Some((0, note("C3"))));
+    }
+
+    #[test]
+    fn selecting_a_track_drops_held_steps_without_a_tap() {
+        let mut track = Track::new(0);
+        let mut view = EditView::default();
+        hold(&mut view, &track, pad(8, 1));
+        view.select(&Track::new(1));
+        assert_eq!(view.held_step(), None);
+        view.release_step(&mut track, pad(8, 1), 0);
+        assert_eq!(steps_at(&track, &[0]), vec![Step::default()]);
+    }
+
+    #[test]
+    fn selecting_a_shorter_track_moves_back_to_its_last_page() {
+        let mut long = Track::new(0);
+        long.length = 64;
+        let mut view = EditView::default();
+        view.arrow(&long, Button::Right);
+        view.select(&long);
+        assert_eq!(view.page(), 1, "kept");
+        view.select(&Track::new(1));
+        assert_eq!(view.page(), 0);
     }
 
     #[test]

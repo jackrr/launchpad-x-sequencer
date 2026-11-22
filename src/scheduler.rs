@@ -3,11 +3,25 @@ use crate::midi_port::{MidiError, MidiPort};
 
 const ALL_NOTES_OFF: u8 = 123;
 
-/// Sends note-ons and the note-offs that end them. Channels are 0–15.
+/// A note and the track and channel (0–15) that play it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Voice {
+    pub track: usize,
+    pub channel: u8,
+    pub note: u8,
+}
+
+impl Voice {
+    fn off(self) -> [u8; 3] {
+        [0x80 | self.channel, self.note, 0]
+    }
+}
+
+/// Sends note-ons and the note-offs that end them.
 #[derive(Default)]
 pub struct Scheduler {
-    /// (due, channel, note)
-    pending: Vec<(Tick, u8, u8)>,
+    /// (due, voice)
+    pending: Vec<(Tick, Voice)>,
     /// Bit n set once channel n has played.
     channels_used: u16,
 }
@@ -17,44 +31,66 @@ impl Scheduler {
         Self::default()
     }
 
-    /// Plays `note` now and ends it `length` ticks later (at least 1). Retriggering a sounding note ends it first.
+    /// Plays `voice` now and ends it `length` ticks later (at least 1). Retriggering a note
+    /// sounding on the same channel ends it first.
     pub fn note(
         &mut self,
         port: &mut impl MidiPort,
         now: Tick,
-        channel: u8,
-        note: u8,
+        voice: Voice,
         velocity: u8,
         length: Tick,
     ) -> Result<(), MidiError> {
         if let Some(i) = self
             .pending
             .iter()
-            .position(|&(_, c, n)| (c, n) == (channel, note))
+            .position(|(_, v)| (v.channel, v.note) == (voice.channel, voice.note))
         {
-            self.pending.swap_remove(i);
-            port.send(&[0x80 | channel, note, 0])?;
+            let (_, sounding) = self.pending.swap_remove(i);
+            port.send(&sounding.off())?;
         }
-        port.send(&[0x90 | channel, note, velocity])?;
-        self.pending.push((now + length.max(1), channel, note));
-        self.channels_used |= 1 << channel;
+        port.send(&[0x90 | voice.channel, voice.note, velocity])?;
+        self.pending.push((now + length.max(1), voice));
+        self.channels_used |= 1 << voice.channel;
         Ok(())
     }
 
     /// Ends every note due at or before `now`.
     pub fn release_due(&mut self, port: &mut impl MidiPort, now: Tick) -> Result<(), MidiError> {
-        let (due, rest) = self.pending.iter().partition(|&&(at, _, _)| at <= now);
+        self.release_where(port, |at, _| at <= now)
+    }
+
+    /// Ends every note `track` is sounding.
+    pub fn release_track(
+        &mut self,
+        port: &mut impl MidiPort,
+        track: usize,
+    ) -> Result<(), MidiError> {
+        self.release_where(port, |_, v| v.track == track)
+    }
+
+    pub fn is_sounding(&self, track: usize) -> bool {
+        self.pending.iter().any(|(_, v)| v.track == track)
+    }
+
+    fn release_where(
+        &mut self,
+        port: &mut impl MidiPort,
+        release: impl Fn(Tick, Voice) -> bool,
+    ) -> Result<(), MidiError> {
+        let (due, rest): (Vec<_>, Vec<_>) =
+            self.pending.iter().partition(|&&(at, v)| release(at, v));
         self.pending = rest;
-        for (_, channel, note) in due {
-            port.send(&[0x80 | channel, note, 0])?;
+        for (_, voice) in due {
+            port.send(&voice.off())?;
         }
         Ok(())
     }
 
     /// Ends every sounding note, then sends all-notes-off on each channel that has played.
     pub fn all_notes_off(&mut self, port: &mut impl MidiPort) -> Result<(), MidiError> {
-        for (_, channel, note) in std::mem::take(&mut self.pending) {
-            port.send(&[0x80 | channel, note, 0])?;
+        for (_, voice) in std::mem::take(&mut self.pending) {
+            port.send(&voice.off())?;
         }
         for channel in (0..16).filter(|c| self.channels_used & (1 << c) != 0) {
             port.send(&[0xB0 | channel, ALL_NOTES_OFF, 0])?;
@@ -85,10 +121,20 @@ mod tests {
             }
         }
 
+        /// On track = channel.
         fn note(&mut self, channel: u8, n: u8, velocity: u8, length: Tick) {
+            self.voice(channel as usize, channel, n, velocity, length);
+        }
+
+        fn voice(&mut self, track: usize, channel: u8, note: u8, velocity: u8, length: Tick) {
             let now = self.clock.now();
+            let voice = Voice {
+                track,
+                channel,
+                note,
+            };
             self.scheduler
-                .note(&mut self.port, now, channel, n, velocity, length)
+                .note(&mut self.port, now, voice, velocity, length)
                 .unwrap();
         }
 
@@ -186,5 +232,37 @@ mod tests {
         rig.port.clear();
         rig.advance(30);
         assert!(rig.port.sent().is_empty(), "nothing left pending");
+    }
+
+    #[test]
+    fn release_track_ends_only_that_tracks_notes_even_on_a_shared_channel() {
+        let mut rig = Rig::new();
+        rig.voice(0, 0, 60, 100, 24);
+        rig.voice(0, 0, 64, 100, 24);
+        rig.voice(1, 0, 67, 100, 24);
+        rig.advance(2);
+        rig.port.clear();
+        rig.scheduler.release_track(&mut rig.port, 0).unwrap();
+        assert_eq!(
+            rig.port.sent(),
+            vec![(2, note_off(1, 60)), (2, note_off(1, 64))]
+        );
+        rig.port.clear();
+        rig.advance(30);
+        assert_eq!(rig.port.sent(), vec![(24, note_off(1, 67))]);
+    }
+
+    #[test]
+    fn a_track_is_sounding_from_note_on_until_its_last_note_off() {
+        let mut rig = Rig::new();
+        assert!(!rig.scheduler.is_sounding(2));
+        rig.voice(2, 5, 60, 100, 3);
+        rig.voice(2, 5, 64, 100, 6);
+        assert!(rig.scheduler.is_sounding(2));
+        assert!(!rig.scheduler.is_sounding(5), "by track, not channel");
+        rig.advance(3);
+        assert!(rig.scheduler.is_sounding(2));
+        rig.advance(3);
+        assert!(!rig.scheduler.is_sounding(2));
     }
 }

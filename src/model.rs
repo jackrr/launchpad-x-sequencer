@@ -117,6 +117,8 @@ pub struct Track {
     pub pattern: usize,
     /// What tapping an empty step enters.
     pub last_entered: Vec<Note>,
+    /// Silences playback only.
+    pub muted: bool,
 }
 
 impl Track {
@@ -130,6 +132,7 @@ impl Track {
             patterns: vec![Pattern::default(); PATTERNS],
             pattern: 0,
             last_entered: vec![Note::new(60, 100)],
+            muted: false,
         }
     }
 
@@ -169,20 +172,28 @@ impl Default for Project {
 }
 
 impl Project {
-    /// Track 1 plays an 8-step C major arpeggio ending in a rest.
+    /// Track 1 plays an 8-step C major arpeggio ending in a rest; track 2 a 6-step bass line in 1/8.
     pub fn demo() -> Project {
         let mut project = Project::default();
         let track = &mut project.tracks[0];
         track.length = 8;
-        for (step, pitch) in track.patterns[0].steps.iter_mut().zip(DEMO) {
+        for (step, pitch) in track.patterns[0].steps.iter_mut().zip(ARPEGGIO) {
             *step = Step::with(vec![Note::new(pitch, 100)]);
+        }
+        let bass = &mut project.tracks[1];
+        bass.length = 6;
+        bass.step_length = StepLength::Eighth;
+        for (step, pitch) in bass.patterns[0].steps.iter_mut().zip(BASS) {
+            *step = Step::with(vec![Note::new(pitch, 90)]);
         }
         project
     }
 }
 
 /// C3 E3 G3 C4 G3 E3 C3; step 8 rests.
-const DEMO: [u8; 7] = [60, 64, 67, 72, 67, 64, 60];
+const ARPEGGIO: [u8; 7] = [60, 64, 67, 72, 67, 64, 60];
+/// C2 C2 G2 C2 E2 G2.
+const BASS: [u8; 6] = [48, 48, 55, 48, 52, 55];
 
 #[cfg(test)]
 mod tests {
@@ -211,6 +222,7 @@ mod tests {
         assert_eq!(track.scale, Scale::Major);
         assert_eq!(track.root, 0);
         assert_eq!(track.last_entered, vec![Note::new(60, 100)], "C3");
+        assert!(!track.muted);
     }
 
     #[test]
@@ -293,7 +305,7 @@ mod tests {
     }
 
     #[test]
-    fn demo_is_a_c_major_arpeggio_with_a_rest_on_track_1_channel_1() {
+    fn demo_is_an_arpeggio_on_track_1_and_a_bass_line_on_track_2() {
         let project = Project::demo();
         let track = &project.tracks[0];
         assert_eq!(track.channel, 0);
@@ -316,8 +328,16 @@ mod tests {
             ]
         );
         assert!(!track.current().steps[7].active);
+        let bass = &project.tracks[1];
+        assert_eq!(bass.channel, 1);
+        assert_eq!((bass.length, bass.step_length), (6, StepLength::Eighth));
+        let pitches: Vec<_> = bass.current().steps[..6]
+            .iter()
+            .map(|s| s.notes[0].pitch)
+            .collect();
+        assert_eq!(pitches, vec![48, 48, 55, 48, 52, 55]);
         assert!(
-            project.tracks[1..]
+            project.tracks[2..]
                 .iter()
                 .all(|t| *t == Track::new(t.channel))
         );

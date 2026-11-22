@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
 use crate::clock::Tick;
-use crate::edit_view::{Area, EditView, HUES};
+use crate::edit_view::{Area, EditView, HUES, INACTIVE_STEP, by_velocity, dim};
 use crate::launchpad::{Button, Control, Input, Led, LedColour, Output, Pad};
 use crate::midi_port::{MidiError, MidiPort};
-use crate::model::{Project, Track};
-use crate::scheduler::Scheduler;
+use crate::model::{Project, TRACKS, Track};
+use crate::scheduler::{Scheduler, Voice};
 
 /// The program on the other end of the Launchpad, writing to a Launchpad port and an instrument port.
 pub trait App {
@@ -23,6 +23,10 @@ pub const HELD: LedColour = LedColour::Static(21);
 pub const OFF: LedColour = LedColour::Static(0);
 pub const PLAYING: LedColour = LedColour::Static(21);
 pub const STOPPED: LedColour = LedColour::Static(1);
+pub const SOUNDING: LedColour = LedColour::Rgb(127, 127, 127);
+pub const MUTED: LedColour = INACTIVE_STEP;
+pub const MUTED_SELECTED: LedColour = LedColour::Rgb(60, 60, 60);
+pub const SHIFT: Button = Button::CaptureMidi;
 pub const BPM: f64 = 120.0;
 const CLOCK: u8 = 0xF8;
 const START: u8 = 0xFA;
@@ -38,7 +42,20 @@ enum Transport {
     },
 }
 
-/// Sends clock continuously, plays track 1 while Session is on, and shows it in the edit view.
+/// Track 1's button is at the top of the right column.
+pub fn track_button(track: usize) -> Button {
+    Button::Scene((TRACKS - track) as u8)
+}
+
+fn button_track(button: Button) -> Option<usize> {
+    match button {
+        Button::Scene(row) => Some(TRACKS - usize::from(row)),
+        _ => None,
+    }
+}
+
+/// Sends clock continuously, plays every unmuted track while Session is on, and shows the
+/// selected track in the edit view.
 pub struct Sequencer<L: MidiPort, I: MidiPort> {
     launchpad: L,
     instrument: I,
@@ -49,6 +66,9 @@ pub struct Sequencer<L: MidiPort, I: MidiPort> {
     /// The latest tick, playing or not.
     now: Tick,
     view: EditView,
+    /// Index of the track in the edit view.
+    selected: usize,
+    shift: bool,
     /// What each control was last sent.
     shown: HashMap<Control, LedColour>,
 }
@@ -65,6 +85,8 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
             position: None,
             now: 0,
             view: EditView::default(),
+            selected: 0,
+            shift: false,
             shown: HashMap::new(),
         };
         sequencer.light(Control::Button(Button::Session), STOPPED)?;
@@ -76,18 +98,26 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
         &self.view
     }
 
+    pub fn project(&self) -> &Project {
+        &self.project
+    }
+
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
     /// Ticks since play; 0 is step 1. `None` while stopped.
     pub fn position(&self) -> Option<Tick> {
         self.position
     }
 
-    /// Index of track 1's playing step. `None` while stopped.
+    /// Index of the selected track's playing step. `None` while stopped.
     pub fn playhead(&self) -> Option<usize> {
         self.position.map(|p| self.track().playhead(p))
     }
 
     fn track(&self) -> &Track {
-        &self.project.tracks[0]
+        &self.project.tracks[self.selected]
     }
 
     fn light(&mut self, control: Control, colour: LedColour) -> Result<(), MidiError> {
@@ -106,20 +136,51 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
     }
 
     fn draw(&mut self) -> Result<(), MidiError> {
-        let leds = self.view.leds(self.track(), HUES[0], self.playhead());
+        let mut leds = self
+            .view
+            .leds(self.track(), HUES[self.selected], self.playhead());
+        leds.extend((0..TRACKS).map(|track| Led {
+            control: Control::Button(track_button(track)),
+            colour: self.track_colour(track),
+        }));
         self.send_changed(leds)
     }
 
+    fn track_colour(&self, track: usize) -> LedColour {
+        let selected = track == self.selected;
+        if self.project.tracks[track].muted {
+            if selected { MUTED_SELECTED } else { MUTED }
+        } else if self.scheduler.is_sounding(track) {
+            SOUNDING
+        } else if selected {
+            by_velocity(HUES[track], 127)
+        } else {
+            dim(HUES[track])
+        }
+    }
+
+    fn press_track(&mut self, track: usize) -> Result<(), MidiError> {
+        if self.shift {
+            let muted = &mut self.project.tracks[track].muted;
+            *muted = !*muted;
+            if *muted {
+                self.scheduler.release_track(&mut self.instrument, track)?;
+            }
+        } else {
+            self.selected = track;
+            self.view.select(&self.project.tracks[track]);
+        }
+        Ok(())
+    }
+
     fn press_pad(&mut self, pad: Pad, velocity: u8) -> Result<(), MidiError> {
+        let track = &mut self.project.tracks[self.selected];
         match self.view.area(pad) {
-            Area::Step(step) => self
-                .view
-                .press_step(&self.project.tracks[0], pad, step, self.now),
+            Area::Step(step) => self.view.press_step(track, pad, step, self.now),
             Area::Key => {
-                let track = &mut self.project.tracks[0];
                 if let Some(pitch) = self.view.press_key(track, pad, velocity) {
-                    let channel = track.channel;
-                    self.instrument.send(&[0x90 | channel, pitch, velocity])?;
+                    self.instrument
+                        .send(&[0x90 | track.channel, pitch, velocity])?;
                 }
             }
         }
@@ -127,16 +188,12 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
     }
 
     fn release_pad(&mut self, pad: Pad) -> Result<(), MidiError> {
-        match self.view.area(pad) {
-            Area::Step(_) => self
-                .view
-                .release_step(&mut self.project.tracks[0], pad, self.now),
-            Area::Key => {
-                if let Some(pitch) = self.view.release_key(pad) {
-                    let channel = self.track().channel;
-                    self.instrument.send(&[0x80 | channel, pitch, 0])?;
-                }
-            }
+        if let Some((channel, pitch)) = self.view.release_key(pad) {
+            return self.instrument.send(&[0x80 | channel, pitch, 0]);
+        }
+        if let Area::Step(_) = self.view.area(pad) {
+            let track = &mut self.project.tracks[self.selected];
+            self.view.release_step(track, pad, self.now);
         }
         Ok(())
     }
@@ -166,20 +223,28 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
         self.draw()
     }
 
-    fn play_step(&mut self, now: Tick, position: Tick) -> Result<(), MidiError> {
-        let track = &self.project.tracks[0];
-        let Some(step) = track.step_starting(position).filter(|s| s.active) else {
-            return Ok(());
-        };
-        for note in &step.notes {
-            self.scheduler.note(
-                &mut self.instrument,
-                now,
-                track.channel,
-                note.pitch,
-                note.velocity,
-                note.ticks(track.step_length),
-            )?;
+    fn play_steps(&mut self, now: Tick, position: Tick) -> Result<(), MidiError> {
+        for (i, track) in self.project.tracks.iter().enumerate() {
+            if track.muted {
+                continue;
+            }
+            let Some(step) = track.step_starting(position).filter(|s| s.active) else {
+                continue;
+            };
+            for note in &step.notes {
+                let voice = Voice {
+                    track: i,
+                    channel: track.channel,
+                    note: note.pitch,
+                };
+                self.scheduler.note(
+                    &mut self.instrument,
+                    now,
+                    voice,
+                    note.velocity,
+                    note.ticks(track.step_length),
+                )?;
+            }
         }
         Ok(())
     }
@@ -204,12 +269,23 @@ impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
                 Some(Input::PadReleased(pad)) => self.release_pad(pad)?,
                 Some(Input::ButtonPressed(Button::Session)) => self.play_or_stop()?,
                 Some(Input::ButtonPressed(button)) if is_arrow(button) => {
-                    self.view.arrow(&self.project.tracks[0], button);
+                    self.view.arrow(&self.project.tracks[self.selected], button);
+                }
+                Some(Input::ButtonPressed(button)) if button_track(button).is_some() => {
+                    self.press_track(button_track(button).unwrap())?;
                 }
                 Some(Input::ButtonReleased(button))
-                    if button == Button::Session || is_arrow(button) => {}
-                Some(Input::ButtonPressed(button)) => self.light(Control::Button(button), HELD)?,
-                Some(Input::ButtonReleased(button)) => self.light(Control::Button(button), OFF)?,
+                    if button == Button::Session
+                        || is_arrow(button)
+                        || button_track(button).is_some() => {}
+                Some(Input::ButtonPressed(button)) => {
+                    self.shift |= button == SHIFT;
+                    self.light(Control::Button(button), HELD)?;
+                }
+                Some(Input::ButtonReleased(button)) => {
+                    self.shift &= button != SHIFT;
+                    self.light(Control::Button(button), OFF)?;
+                }
                 Some(Input::Aftertouch { .. }) | None => continue,
             }
             self.draw()?;
@@ -226,15 +302,11 @@ impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
         self.instrument.send(&[CLOCK])?;
         self.scheduler.release_due(&mut self.instrument, now)?;
         if let Transport::Playing { started_at } = self.transport {
-            let before = self.playhead();
             let position = now - started_at;
             self.position = Some(position);
-            self.play_step(now, position)?;
-            if self.playhead() != before {
-                self.draw()?;
-            }
+            self.play_steps(now, position)?;
         }
-        Ok(())
+        self.draw()
     }
 
     fn shutdown(&mut self) -> Result<(), MidiError> {
@@ -249,17 +321,37 @@ impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
 mod tests {
     use super::*;
     use crate::clock::PPQN;
-    use crate::edit_view::{
-        INACTIVE_STEP, PLAYHEAD, PRESSED_KEY, SCALE_KEY, by_velocity, dim, faint, held_step,
-        tap_ticks,
-    };
+    use crate::edit_view::{PLAYHEAD, PRESSED_KEY, SCALE_KEY, faint, held_step, tap_ticks};
     use crate::launchpad::Output;
     use crate::midi_port::MemoryPort;
     use crate::model::{Note, Step, StepLength};
-    use crate::testing::{FakeClock, Frame, Harness, note, note_off, note_on};
+    use crate::testing::{FakeClock, Frame, Harness, Sent, note, note_off, note_on};
 
     const SESSION: Control = Control::Button(Button::Session);
     const HUE: u8 = HUES[0];
+
+    /// The demo with only track 1's arpeggio.
+    fn arpeggio_project() -> Project {
+        let mut project = Project::demo();
+        project.tracks[1] = Track::new(1);
+        project
+    }
+
+    fn arpeggio() -> Harness {
+        Harness::with(arpeggio_project())
+    }
+
+    fn track_led(h: &Harness, track: usize) -> LedColour {
+        h.sim.led(Control::Button(track_button(track)))
+    }
+
+    fn ons(h: &Harness) -> Vec<Sent> {
+        h.instrument
+            .notes()
+            .into_iter()
+            .filter(|(_, m)| m[0] & 0xF0 == 0x90)
+            .collect()
+    }
 
     fn pad(row: u8, col: u8) -> Pad {
         Pad::new(row, col).unwrap()
@@ -286,7 +378,7 @@ mod tests {
 
     #[test]
     fn start_enters_programmer_mode_and_shutdown_leaves_it() {
-        let mut h = Harness::new();
+        let mut h = arpeggio();
         assert!(h.sim.is_programmer_mode());
         h.app.shutdown().unwrap();
         h.sync();
@@ -295,7 +387,7 @@ mod tests {
 
     #[test]
     fn clock_is_sent_every_tick_while_stopped() {
-        let mut h = Harness::new();
+        let mut h = arpeggio();
         h.advance(PPQN);
         let sent = h.instrument.sent();
         assert_eq!(sent.len(), 24);
@@ -305,7 +397,7 @@ mod tests {
 
     #[test]
     fn play_sends_start_on_the_next_tick_before_its_clock_and_step_1() {
-        let mut h = Harness::new();
+        let mut h = arpeggio();
         h.advance(5);
         h.instrument.clear();
         h.session();
@@ -324,7 +416,7 @@ mod tests {
 
     #[test]
     fn session_then_2_beats_plays_the_arpeggio_and_the_playhead_reaches_the_rest() {
-        let mut h = Harness::new();
+        let mut h = arpeggio();
         h.session();
         h.advance_beats(2);
         h.sim.poll().unwrap();
@@ -351,7 +443,7 @@ mod tests {
 
     #[test]
     fn each_note_lasts_one_step() {
-        let mut h = Harness::new();
+        let mut h = arpeggio();
         h.session();
         h.advance(13);
         assert_eq!(
@@ -368,7 +460,7 @@ mod tests {
 
     #[test]
     fn the_pattern_loops_after_8_steps() {
-        let mut h = Harness::new();
+        let mut h = arpeggio();
         h.session();
         h.advance(48);
         h.instrument.clear();
@@ -426,7 +518,7 @@ mod tests {
 
     #[test]
     fn step_row_shows_active_steps_and_the_playhead() {
-        let mut h = Harness::new();
+        let mut h = arpeggio();
         let mut expected = vec![by_velocity(HUE, 100); 7];
         expected.push(faint(HUE));
         assert_eq!(step_row(&h), expected, "stopped: no playhead");
@@ -442,14 +534,14 @@ mod tests {
 
     #[test]
     fn steps_past_the_track_length_are_unlit() {
-        let h = Harness::new();
+        let h = arpeggio();
         assert_eq!(led(&h, 7, 1), OFF, "step 9 of 8");
         assert_eq!(led(&h, 5, 8), OFF);
     }
 
     #[test]
     fn stop_sends_stop_ends_sounding_notes_and_clock_continues() {
-        let mut h = Harness::new();
+        let mut h = arpeggio();
         h.session();
         h.advance(3);
         h.instrument.clear();
@@ -471,7 +563,7 @@ mod tests {
 
     #[test]
     fn play_again_restarts_at_step_1() {
-        let mut h = Harness::new();
+        let mut h = arpeggio();
         h.session();
         h.advance(30);
         h.session();
@@ -492,7 +584,7 @@ mod tests {
 
     #[test]
     fn stopping_before_the_next_tick_cancels_play() {
-        let mut h = Harness::new();
+        let mut h = arpeggio();
         h.session();
         h.session();
         h.advance(PPQN);
@@ -502,7 +594,7 @@ mod tests {
 
     #[test]
     fn session_lights_green_while_playing_and_dim_while_stopped() {
-        let mut h = Harness::new();
+        let mut h = arpeggio();
         assert_eq!(h.sim.led(SESSION), STOPPED);
         h.session();
         h.advance(1);
@@ -514,7 +606,7 @@ mod tests {
 
     #[test]
     fn shutdown_while_playing_stops_first() {
-        let mut h = Harness::new();
+        let mut h = arpeggio();
         h.session();
         h.advance(1);
         h.instrument.clear();
@@ -531,7 +623,7 @@ mod tests {
 
     #[test]
     fn keys_play_the_scale_live_with_the_pad_velocity_on_the_track_channel() {
-        let mut project = Project::demo();
+        let mut project = arpeggio_project();
         project.tracks[0].channel = 2;
         let mut h = Harness::with(project);
         let p = pad(2, 3);
@@ -551,7 +643,7 @@ mod tests {
 
     #[test]
     fn up_raises_the_keyboard_an_octave_and_a_held_key_releases_its_own_note() {
-        let mut h = Harness::new();
+        let mut h = arpeggio();
         h.press(pad(1, 1));
         h.tap_button(Button::Up);
         h.release(pad(1, 1));
@@ -575,7 +667,7 @@ mod tests {
 
     #[test]
     fn right_pages_to_steps_33_to_64() {
-        let mut project = Project::demo();
+        let mut project = arpeggio_project();
         let track = &mut project.tracks[0];
         track.length = 40;
         track.patterns[0].steps[32] = Step::with(vec![Note::new(60, 127)]);
@@ -600,7 +692,7 @@ mod tests {
 
     #[test]
     fn holding_a_step_flashes_it_and_lights_its_notes_without_playing() {
-        let mut h = Harness::new();
+        let mut h = arpeggio();
         h.press(pad(8, 2));
         assert_eq!(led(&h, 8, 2), held_step(HUE));
         assert_eq!(led(&h, 1, 3), by_velocity(HUE, 100), "E3");
@@ -619,7 +711,7 @@ mod tests {
 
     #[test]
     fn tapping_a_step_turns_it_off_and_tapping_the_rest_plays_the_last_keys() {
-        let mut h = Harness::new();
+        let mut h = arpeggio();
         tap(&mut h, pad(8, 1));
         assert_eq!(led(&h, 8, 1), INACTIVE_STEP);
         h.sim.press(pad(1, 5), 80).unwrap();
@@ -648,7 +740,7 @@ mod tests {
 
     #[test]
     fn a_slow_release_is_a_hold() {
-        let mut h = Harness::new();
+        let mut h = arpeggio();
         h.press(pad(8, 1));
         h.advance(tap_ticks() + 1);
         h.release(pad(8, 1));
@@ -657,7 +749,7 @@ mod tests {
 
     #[test]
     fn a_button_pressed_while_holding_a_step_cancels_its_tap() {
-        let mut h = Harness::new();
+        let mut h = arpeggio();
         h.press(pad(8, 1));
         h.tap_button(Button::Up);
         h.release(pad(8, 1));
@@ -666,7 +758,7 @@ mod tests {
 
     #[test]
     fn keys_with_a_step_held_preview_added_notes_on_the_track_channel() {
-        let mut project = Project::demo();
+        let mut project = arpeggio_project();
         project.tracks[0].channel = 4;
         let mut h = Harness::with(project);
         h.press(pad(8, 1));
@@ -691,7 +783,7 @@ mod tests {
 
     #[test]
     fn hold_a_and_tap_b_lengthens_a_notes_through_b() {
-        let mut h = Harness::new();
+        let mut h = arpeggio();
         h.press(pad(8, 1));
         tap(&mut h, pad(8, 3));
         h.release(pad(8, 1));
@@ -713,7 +805,7 @@ mod tests {
 
     #[test]
     fn the_keyboard_lights_the_playing_step_in_white() {
-        let mut h = Harness::new();
+        let mut h = arpeggio();
         h.session();
         h.advance(7);
         h.sim.poll().unwrap();
@@ -729,9 +821,10 @@ mod tests {
     fn only_changed_leds_are_sent() {
         let (app_port, mut device) = MemoryPort::pair();
         let clock = FakeClock::new();
-        let mut app = Sequencer::start(app_port, clock.recording_port(), Project::demo()).unwrap();
+        let mut app =
+            Sequencer::start(app_port, clock.recording_port(), arpeggio_project()).unwrap();
         let first = led_messages(&mut device);
-        assert_eq!(first.iter().map(Vec::len).sum::<usize>(), 1 + 64 + 4);
+        assert_eq!(first.iter().map(Vec::len).sum::<usize>(), 1 + 64 + 4 + 8);
         app.tick(1).unwrap();
         assert!(led_messages(&mut device).is_empty());
         app.play_or_stop().unwrap();
@@ -745,14 +838,176 @@ mod tests {
         changed.sort_by_key(|c| c.index());
         assert_eq!(
             changed,
-            vec![Control::Pad(pad(1, 1)), Control::Pad(pad(8, 1))],
-            "playhead onto step 1 and its C3 key"
+            vec![
+                Control::Pad(pad(1, 1)),
+                Control::Pad(pad(8, 1)),
+                Control::Button(track_button(0))
+            ],
+            "playhead onto step 1, its C3 key, and track 1 sounding"
         );
     }
 
     #[test]
-    fn other_held_buttons_light_without_playing() {
+    fn every_unmuted_track_plays_with_its_own_length_and_step_length_and_channel() {
         let mut h = Harness::new();
+        h.session();
+        h.advance(PPQN * 3 + 1);
+        let bass: Vec<_> = ons(&h).into_iter().filter(|(_, m)| m[0] == 0x91).collect();
+        let expected: Vec<_> = ["C2", "C2", "G2", "C2", "E2", "G2", "C2"]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (1 + 12 * i as Tick, note_on(2, note(n), 90)))
+            .collect();
+        assert_eq!(bass, expected, "6 eighths then wraps");
+        assert_eq!(
+            ons(&h).iter().filter(|(_, m)| m[0] == 0x90).count(),
+            12,
+            "track 1 still plays its 16ths"
+        );
+    }
+
+    #[test]
+    fn right_column_selects_the_track_shown_in_the_edit_view() {
+        let mut h = Harness::new();
+        assert_eq!(track_button(0), Button::Scene(8), "track 1 at the top");
+        assert_eq!(track_button(7), Button::Scene(1));
+        h.tap_button(Button::Scene(7));
+        assert_eq!(h.app.selected(), 1);
+        assert_eq!(step_row(&h)[..6], [by_velocity(HUES[1], 90); 6]);
+        assert_eq!(led(&h, 8, 7), OFF, "step 7 of 6");
+        tap(&mut h, pad(8, 1));
+        assert!(!h.app.project().tracks[1].current().steps[0].active);
+        assert!(h.app.project().tracks[0].current().steps[0].active);
+        h.sim.press(pad(1, 1), 70).unwrap();
+        h.sync();
+        h.release(pad(1, 1));
+        assert_eq!(
+            h.instrument.notes(),
+            vec![
+                (0, note_on(2, note("C3"), 70)),
+                (0, note_off(2, note("C3")))
+            ]
+        );
+    }
+
+    #[test]
+    fn the_playhead_follows_the_selected_track() {
+        let mut h = Harness::new();
+        h.session();
+        h.advance(13);
+        assert_eq!(h.app.playhead(), Some(2));
+        h.tap_button(Button::Scene(7));
+        assert_eq!(h.app.playhead(), Some(1));
+        assert_eq!(step_row(&h)[1], PLAYHEAD);
+    }
+
+    #[test]
+    fn a_key_held_while_switching_tracks_releases_on_its_own_channel() {
+        let mut h = Harness::new();
+        h.press(pad(1, 1));
+        h.tap_button(Button::Scene(5));
+        h.release(pad(1, 1));
+        assert_eq!(
+            h.instrument.notes(),
+            vec![
+                (0, note_on(1, note("C3"), 127)),
+                (0, note_off(1, note("C3")))
+            ]
+        );
+    }
+
+    #[test]
+    fn switching_tracks_drops_a_held_step() {
+        let mut h = Harness::new();
+        h.press(pad(8, 1));
+        h.tap_button(Button::Scene(7));
+        h.release(pad(8, 1));
+        assert!(h.app.project().tracks[0].current().steps[0].active);
+        assert!(h.app.project().tracks[1].current().steps[0].active);
+    }
+
+    #[test]
+    fn track_buttons_show_hue_dim_unless_selected_and_white_while_sounding() {
+        let mut h = Harness::new();
+        assert_eq!(track_led(&h, 0), by_velocity(HUES[0], 127), "selected");
+        for (track, hue) in HUES.iter().enumerate().skip(1) {
+            assert_eq!(track_led(&h, track), dim(*hue));
+        }
+        h.session();
+        h.advance(1);
+        h.sim.poll().unwrap();
+        assert_eq!(track_led(&h, 0), SOUNDING);
+        assert_eq!(track_led(&h, 1), SOUNDING);
+        assert_eq!(track_led(&h, 2), dim(HUES[2]));
+        h.advance(42);
+        h.sim.poll().unwrap();
+        assert_eq!(track_led(&h, 0), by_velocity(HUES[0], 127), "step 8 rests");
+        h.tap_button(Button::Scene(7));
+        h.session();
+        assert_eq!(track_led(&h, 0), dim(HUES[0]));
+        assert_eq!(
+            track_led(&h, 1),
+            by_velocity(HUES[1], 127),
+            "stop ends notes"
+        );
+    }
+
+    fn shift_tap(h: &mut Harness, button: Button) {
+        h.sim.press_button(SHIFT).unwrap();
+        h.tap_button(button);
+        h.sim.release_button(SHIFT).unwrap();
+        h.sync();
+    }
+
+    #[test]
+    fn shift_and_a_track_button_mutes_it_ending_its_notes_and_again_unmutes() {
+        let mut h = Harness::new();
+        h.session();
+        h.advance(3);
+        h.instrument.clear();
+        shift_tap(&mut h, Button::Scene(7));
+        assert!(h.app.project().tracks[1].muted);
+        assert_eq!(h.app.selected(), 0, "mute does not select");
+        assert_eq!(h.instrument.notes(), vec![(3, note_off(2, note("C2")))]);
+        assert_eq!(track_led(&h, 1), MUTED);
+        h.advance(PPQN * 2);
+        assert!(ons(&h).iter().all(|(_, m)| m[0] == 0x90), "track 2 silent");
+        assert_eq!(track_led(&h, 1), MUTED, "never white while muted");
+        shift_tap(&mut h, Button::Scene(7));
+        assert!(!h.app.project().tracks[1].muted);
+        h.instrument.clear();
+        h.advance(PPQN * 2);
+        assert!(ons(&h).iter().any(|(_, m)| m[0] == 0x91));
+    }
+
+    #[test]
+    fn a_muted_selected_track_is_bright_grey_and_still_edits_and_plays_live() {
+        let mut h = Harness::new();
+        shift_tap(&mut h, Button::Scene(8));
+        assert_eq!(track_led(&h, 0), MUTED_SELECTED);
+        assert_eq!(h.sim.led(Control::Button(SHIFT)), OFF);
+        tap(&mut h, pad(8, 1));
+        assert!(!h.app.project().tracks[0].current().steps[0].active);
+        h.press(pad(1, 1));
+        assert_eq!(h.instrument.notes(), vec![(0, note_on(1, note("C3"), 127))]);
+    }
+
+    #[test]
+    fn muting_ends_only_the_tracks_own_notes_on_a_shared_channel() {
+        let mut project = arpeggio_project();
+        project.tracks[2].channel = 0;
+        project.tracks[2].patterns[0].steps[0] = Step::with(vec![Note::new(72, 100)]);
+        let mut h = Harness::with(project);
+        h.session();
+        h.advance(2);
+        h.instrument.clear();
+        shift_tap(&mut h, Button::Scene(6));
+        assert_eq!(h.instrument.notes(), vec![(2, note_off(1, 72))]);
+    }
+
+    #[test]
+    fn other_held_buttons_light_without_playing() {
+        let mut h = arpeggio();
         let b = Button::CaptureMidi;
         h.sim.press_button(b).unwrap();
         h.sync();
