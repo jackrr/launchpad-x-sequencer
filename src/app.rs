@@ -46,6 +46,8 @@ pub struct Sequencer<L: MidiPort, I: MidiPort> {
     project: Project,
     transport: Transport,
     position: Option<Tick>,
+    /// The latest tick, playing or not.
+    now: Tick,
     view: EditView,
     /// What each control was last sent.
     shown: HashMap<Control, LedColour>,
@@ -61,6 +63,7 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
             project,
             transport: Transport::Stopped,
             position: None,
+            now: 0,
             view: EditView::default(),
             shown: HashMap::new(),
         };
@@ -109,10 +112,12 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
 
     fn press_pad(&mut self, pad: Pad, velocity: u8) -> Result<(), MidiError> {
         match self.view.area(pad) {
-            Area::Step(step) => self.view.hold_step(pad, step),
+            Area::Step(step) => self
+                .view
+                .press_step(&self.project.tracks[0], pad, step, self.now),
             Area::Key => {
-                let track = &self.project.tracks[0];
-                if let Some(pitch) = self.view.press_key(track, pad) {
+                let track = &mut self.project.tracks[0];
+                if let Some(pitch) = self.view.press_key(track, pad, velocity) {
                     let channel = track.channel;
                     self.instrument.send(&[0x90 | channel, pitch, velocity])?;
                 }
@@ -123,7 +128,9 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
 
     fn release_pad(&mut self, pad: Pad) -> Result<(), MidiError> {
         match self.view.area(pad) {
-            Area::Step(_) => self.view.release_step(pad),
+            Area::Step(_) => self
+                .view
+                .release_step(&mut self.project.tracks[0], pad, self.now),
             Area::Key => {
                 if let Some(pitch) = self.view.release_key(pad) {
                     let channel = self.track().channel;
@@ -188,7 +195,11 @@ fn is_arrow(button: Button) -> bool {
 impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
     fn poll(&mut self) -> Result<(), MidiError> {
         while let Some(message) = self.launchpad.try_recv()? {
-            match Input::decode(&message) {
+            let input = Input::decode(&message);
+            if let Some(Input::ButtonPressed(_)) = input {
+                self.view.interrupt();
+            }
+            match input {
                 Some(Input::PadPressed { pad, velocity }) => self.press_pad(pad, velocity)?,
                 Some(Input::PadReleased(pad)) => self.release_pad(pad)?,
                 Some(Input::ButtonPressed(Button::Session)) => self.play_or_stop()?,
@@ -207,6 +218,7 @@ impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
     }
 
     fn tick(&mut self, now: Tick) -> Result<(), MidiError> {
+        self.now = now;
         if self.transport == Transport::Starting {
             self.instrument.send(&[START])?;
             self.transport = Transport::Playing { started_at: now };
@@ -237,7 +249,10 @@ impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
 mod tests {
     use super::*;
     use crate::clock::PPQN;
-    use crate::edit_view::{PLAYHEAD, PRESSED_KEY, SCALE_KEY, by_velocity, dim, faint, held_step};
+    use crate::edit_view::{
+        INACTIVE_STEP, PLAYHEAD, PRESSED_KEY, SCALE_KEY, by_velocity, dim, faint, held_step,
+        tap_ticks,
+    };
     use crate::launchpad::Output;
     use crate::midi_port::MemoryPort;
     use crate::model::{Note, Step, StepLength};
@@ -591,9 +606,109 @@ mod tests {
         assert_eq!(led(&h, 1, 3), by_velocity(HUE, 100), "E3");
         assert_eq!(led(&h, 1, 1), dim(HUE), "C3 is a root, not in the step");
         assert!(h.instrument.sent().is_empty());
+        h.advance(tap_ticks() + 1);
         h.release(pad(8, 2));
         assert_eq!(led(&h, 8, 2), by_velocity(HUE, 100));
         assert_eq!(led(&h, 1, 3), SCALE_KEY);
+    }
+
+    fn tap(h: &mut Harness, p: Pad) {
+        h.press(p);
+        h.release(p);
+    }
+
+    #[test]
+    fn tapping_a_step_turns_it_off_and_tapping_the_rest_plays_the_last_keys() {
+        let mut h = Harness::new();
+        tap(&mut h, pad(8, 1));
+        assert_eq!(led(&h, 8, 1), INACTIVE_STEP);
+        h.sim.press(pad(1, 5), 80).unwrap();
+        h.sync();
+        h.release(pad(1, 5));
+        tap(&mut h, pad(8, 8));
+        assert_eq!(led(&h, 8, 8), by_velocity(HUE, 80));
+        h.instrument.clear();
+        h.session();
+        h.advance(PPQN * 2);
+        let ons: Vec<_> = h
+            .instrument
+            .notes()
+            .into_iter()
+            .filter(|(_, m)| m[0] & 0xF0 == 0x90)
+            .map(|(_, m)| m[1])
+            .collect();
+        assert_eq!(
+            ons,
+            ["E3", "G3", "C4", "G3", "E3", "C3", "G3"]
+                .map(note)
+                .to_vec(),
+            "step 1 silent; step 8 plays G3"
+        );
+    }
+
+    #[test]
+    fn a_slow_release_is_a_hold() {
+        let mut h = Harness::new();
+        h.press(pad(8, 1));
+        h.advance(tap_ticks() + 1);
+        h.release(pad(8, 1));
+        assert_eq!(led(&h, 8, 1), by_velocity(HUE, 100));
+    }
+
+    #[test]
+    fn a_button_pressed_while_holding_a_step_cancels_its_tap() {
+        let mut h = Harness::new();
+        h.press(pad(8, 1));
+        h.tap_button(Button::Up);
+        h.release(pad(8, 1));
+        assert_eq!(led(&h, 8, 1), by_velocity(HUE, 100));
+    }
+
+    #[test]
+    fn keys_with_a_step_held_preview_added_notes_on_the_track_channel() {
+        let mut project = Project::demo();
+        project.tracks[0].channel = 4;
+        let mut h = Harness::with(project);
+        h.press(pad(8, 1));
+        h.sim.press(pad(1, 3), 45).unwrap();
+        h.sync();
+        h.release(pad(1, 3));
+        h.press(pad(1, 1));
+        h.release(pad(1, 1));
+        h.release(pad(8, 1));
+        assert_eq!(
+            h.instrument.notes(),
+            vec![
+                (0, note_on(5, note("E3"), 45)),
+                (0, note_off(5, note("E3")))
+            ],
+            "adding E3 previews it; removing C3 is silent"
+        );
+        h.press(pad(8, 1));
+        assert_eq!(led(&h, 1, 3), by_velocity(HUE, 45));
+        assert_eq!(led(&h, 1, 1), dim(HUE), "C3 removed");
+    }
+
+    #[test]
+    fn hold_a_and_tap_b_lengthens_a_notes_through_b() {
+        let mut h = Harness::new();
+        h.press(pad(8, 1));
+        tap(&mut h, pad(8, 3));
+        h.release(pad(8, 1));
+        h.session();
+        h.advance(19);
+        assert_eq!(
+            h.instrument.notes()[..2],
+            [
+                (1, note_on(1, note("C3"), 100)),
+                (7, note_on(1, note("E3"), 100))
+            ]
+        );
+        assert!(
+            h.instrument
+                .notes()
+                .contains(&(19, note_off(1, note("C3"))))
+        );
     }
 
     #[test]

@@ -1,6 +1,11 @@
+use crate::app::BPM;
+use crate::clock::{PPQN, Tick};
 use crate::launchpad::{Button, Control, Led, LedColour, Pad};
-use crate::model::{MAX_STEPS, Track};
+use crate::model::{MAX_STEPS, Note, Track, UNITS_PER_STEP};
 use crate::palette;
+
+/// Longest press that counts as a tap.
+const TAP_MS: f64 = 250.0;
 
 pub const STEPS_PER_PAGE: usize = 32;
 /// The bottom rows are keys, the rest steps.
@@ -54,12 +59,28 @@ pub enum Area {
     Key,
 }
 
+/// Ticks in `TAP_MS` at `BPM`.
+pub fn tap_ticks() -> Tick {
+    (TAP_MS / 60_000.0 * BPM * PPQN as f64).round() as Tick
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HeldStep {
+    pad: Pad,
+    step: usize,
+    pressed_at: Tick,
+    /// Nothing else was held when it was pressed.
+    alone: bool,
+    /// Something else was pressed while it was held, so its release is not a tap.
+    used: bool,
+}
+
 /// The split edit view: steps on top, a scale keyboard below.
 #[derive(Debug, Default)]
 pub struct EditView {
     page: usize,
     octave: i8,
-    held_steps: Vec<(Pad, usize)>,
+    held_steps: Vec<HeldStep>,
     pressed_keys: Vec<(Pad, u8)>,
 }
 
@@ -90,20 +111,80 @@ impl EditView {
 
     /// The most recently held step still held.
     pub fn held_step(&self) -> Option<usize> {
-        self.held_steps.last().map(|(_, step)| *step)
+        self.held_steps.last().map(|h| h.step)
     }
 
-    pub fn hold_step(&mut self, pad: Pad, step: usize) {
-        self.held_steps.push((pad, step));
+    /// Steps past the track length are ignored.
+    pub fn press_step(&mut self, track: &Track, pad: Pad, step: usize, now: Tick) {
+        if step >= track.length {
+            return;
+        }
+        let alone = self.held_steps.is_empty() && self.pressed_keys.is_empty();
+        self.interrupt();
+        self.held_steps.push(HeldStep {
+            pad,
+            step,
+            pressed_at: now,
+            alone,
+            used: false,
+        });
     }
 
-    pub fn release_step(&mut self, pad: Pad) {
-        self.held_steps.retain(|(p, _)| *p != pad);
+    /// A tap toggles the step, or extends every other held step to it.
+    pub fn release_step(&mut self, track: &mut Track, pad: Pad, now: Tick) {
+        let Some(i) = self.held_steps.iter().position(|h| h.pad == pad) else {
+            return;
+        };
+        let released = self.held_steps.remove(i);
+        if released.used || now - released.pressed_at > tap_ticks() {
+            return;
+        }
+        if self.held_steps.is_empty() {
+            if released.alone {
+                toggle(track, released.step);
+            }
+        } else {
+            for held in &self.held_steps {
+                extend(track, held.step, released.step);
+            }
+        }
     }
 
-    /// The pitch to play, if the key has one.
-    pub fn press_key(&mut self, track: &Track, pad: Pad) -> Option<u8> {
+    /// Something else was pressed: no held step's release is a tap.
+    pub fn interrupt(&mut self) {
+        for held in &mut self.held_steps {
+            held.used = true;
+        }
+    }
+
+    /// Adds or removes the key's note on every held step, or with none held plays live
+    /// and sets the last-entered notes. Returns the pitch to sound.
+    pub fn press_key(&mut self, track: &mut Track, pad: Pad, velocity: u8) -> Option<u8> {
         let pitch = self.pitch(track, pad)?;
+        if let Some(latest) = self.held_step() {
+            self.interrupt();
+            let remove = track.current().steps[latest]
+                .notes
+                .iter()
+                .any(|n| n.pitch == pitch);
+            for held in &self.held_steps {
+                let step = &mut track.current_mut().steps[held.step];
+                if remove {
+                    step.notes.retain(|n| n.pitch != pitch);
+                } else {
+                    set_note(&mut step.notes, pitch, velocity);
+                    step.active = true;
+                }
+            }
+            if remove {
+                return None;
+            }
+        } else {
+            if self.pressed_keys.is_empty() {
+                track.last_entered.clear();
+            }
+            set_note(&mut track.last_entered, pitch, velocity);
+        }
         self.pressed_keys.push((pad, pitch));
         Some(pitch)
     }
@@ -168,7 +249,7 @@ impl EditView {
     ) -> LedColour {
         let s = &track.current().steps[step];
         let loudest = s.notes.iter().map(|n| n.velocity).max();
-        if self.held_steps.iter().any(|(_, held)| *held == step) {
+        if self.held_steps.iter().any(|h| h.step == step) {
             held_step(hue)
         } else if playhead == Some(step) {
             PLAYHEAD
@@ -207,6 +288,41 @@ impl EditView {
         } else {
             SCALE_KEY
         }
+    }
+}
+
+/// Turns a step with notes on or off; an empty step gets the last-entered notes.
+fn toggle(track: &mut Track, step: usize) {
+    let notes = track.last_entered.clone();
+    let s = &mut track.current_mut().steps[step];
+    if s.notes.is_empty() {
+        s.notes = notes;
+        s.active = true;
+    } else {
+        s.active = !s.active;
+    }
+}
+
+/// Lengthens `from`'s notes to end with step `to`, wrapping around the loop.
+fn extend(track: &mut Track, from: usize, to: usize) {
+    let steps = (to + track.length - from) % track.length + 1;
+    let length = steps as u16 * UNITS_PER_STEP;
+    let notes = track.last_entered.clone();
+    let s = &mut track.current_mut().steps[from];
+    if s.notes.is_empty() {
+        s.notes = notes;
+    }
+    for note in &mut s.notes {
+        note.length = length;
+    }
+    s.active = true;
+}
+
+/// Adds a one-step note, or updates the velocity of one already at `pitch`.
+fn set_note(notes: &mut Vec<Note>, pitch: u8, velocity: u8) {
+    match notes.iter_mut().find(|n| n.pitch == pitch) {
+        Some(note) => note.velocity = velocity,
+        None => notes.push(Note::new(pitch, velocity)),
     }
 }
 
@@ -448,14 +564,14 @@ mod tests {
 
     #[test]
     fn playhead_is_white_and_a_held_step_flashes_hue_and_white() {
-        let track = track_with(&[(0, Step::with(vec![Note::new(60, 100)]))]);
+        let mut track = track_with(&[(0, Step::with(vec![Note::new(60, 100)]))]);
         let mut view = EditView::default();
         let leds = view.leds(&track, HUES[0], Some(1));
         assert_eq!(pad_colour(&leds, 8, 2), PLAYHEAD);
-        view.hold_step(pad(8, 1), 0);
+        view.press_step(&track, pad(8, 1), 0, 0);
         let leds = view.leds(&track, HUES[0], Some(0));
         assert_eq!(pad_colour(&leds, 8, 1), held_step(HUES[0]));
-        view.release_step(pad(8, 1));
+        view.release_step(&mut track, pad(8, 1), LONG);
         assert_eq!(view.held_step(), None);
     }
 
@@ -481,7 +597,7 @@ mod tests {
         ]);
         let hue = HUES[1];
         let mut view = EditView::default();
-        view.hold_step(pad(8, 1), 0);
+        view.press_step(&track, pad(8, 1), 0, 0);
         let leds = view.leds(&track, hue, Some(1));
         assert_eq!(pad_colour(&leds, 1, 1), by_velocity(hue, 127), "C3 held");
         assert_eq!(
@@ -513,9 +629,9 @@ mod tests {
 
     #[test]
     fn pressed_keys_light_white_and_release_their_original_pitch() {
-        let track = Track::new(0);
+        let mut track = Track::new(0);
         let mut view = EditView::default();
-        assert_eq!(view.press_key(&track, pad(1, 1)), Some(note("C3")));
+        assert_eq!(view.press_key(&mut track, pad(1, 1), 100), Some(note("C3")));
         let leds = view.leds(&track, HUES[0], None);
         assert_eq!(pad_colour(&leds, 1, 1), PRESSED_KEY);
         assert_eq!(pad_colour(&leds, 1, 8), dim(HUES[0]), "C4 not pressed");
@@ -529,19 +645,331 @@ mod tests {
         let mut track = Track::new(0);
         track.length = 64;
         let mut view = EditView::default();
-        view.hold_step(pad(8, 1), 0);
+        view.press_step(&track, pad(8, 1), 0, 0);
         view.arrow(&track, Button::Right);
-        view.release_step(pad(8, 1));
+        view.release_step(&mut track, pad(8, 1), LONG);
         assert_eq!(view.held_step(), None);
     }
 
     #[test]
     fn the_latest_held_step_drives_the_keyboard() {
+        let mut track = Track::new(0);
         let mut view = EditView::default();
-        view.hold_step(pad(8, 1), 0);
-        view.hold_step(pad(8, 3), 2);
+        view.press_step(&track, pad(8, 1), 0, 0);
+        view.press_step(&track, pad(8, 3), 2, 0);
         assert_eq!(view.held_step(), Some(2));
-        view.release_step(pad(8, 3));
+        view.release_step(&mut track, pad(8, 3), LONG);
         assert_eq!(view.held_step(), Some(0));
+    }
+
+    /// Ticks past the tap limit.
+    const LONG: Tick = 100;
+    const C3: u8 = 60;
+    const E3: u8 = 64;
+    const G3: u8 = 67;
+
+    fn steps_at(track: &Track, steps: &[usize]) -> Vec<Step> {
+        steps
+            .iter()
+            .map(|s| track.current().steps[*s].clone())
+            .collect()
+    }
+
+    fn tap(view: &mut EditView, track: &mut Track, p: Pad) {
+        let Area::Step(step) = view.area(p) else {
+            panic!("not a step")
+        };
+        view.press_step(track, p, step, 0);
+        view.release_step(track, p, 0);
+    }
+
+    fn hold(view: &mut EditView, track: &Track, p: Pad) {
+        let Area::Step(step) = view.area(p) else {
+            panic!("not a step")
+        };
+        view.press_step(track, p, step, 0);
+    }
+
+    fn tap_key(view: &mut EditView, track: &mut Track, p: Pad, velocity: u8) -> Option<u8> {
+        let pitch = view.press_key(track, p, velocity);
+        view.release_key(p);
+        pitch
+    }
+
+    #[test]
+    fn a_tap_is_250_ms_at_120_bpm() {
+        assert_eq!(tap_ticks(), 12);
+    }
+
+    #[test]
+    fn tapping_an_empty_step_enters_the_last_entered_notes() {
+        let mut track = Track::new(0);
+        track.last_entered = vec![Note::new(C3, 90), Note::new(G3, 40)];
+        let mut view = EditView::default();
+        tap(&mut view, &mut track, pad(8, 3));
+        assert_eq!(
+            steps_at(&track, &[2]),
+            vec![Step::with(vec![Note::new(C3, 90), Note::new(G3, 40)])]
+        );
+        assert_eq!(view.held_step(), None);
+    }
+
+    #[test]
+    fn tapping_a_step_with_notes_turns_it_off_and_on_keeping_its_notes() {
+        let mut track = track_with(&[(0, Step::with(vec![Note::new(E3, 100)]))]);
+        let mut view = EditView::default();
+        tap(&mut view, &mut track, pad(8, 1));
+        assert_eq!(
+            steps_at(&track, &[0]),
+            vec![Step {
+                active: false,
+                notes: vec![Note::new(E3, 100)]
+            }]
+        );
+        tap(&mut view, &mut track, pad(8, 1));
+        assert_eq!(
+            steps_at(&track, &[0]),
+            vec![Step::with(vec![Note::new(E3, 100)])]
+        );
+    }
+
+    #[test]
+    fn a_release_after_the_tap_limit_is_a_hold_and_changes_nothing() {
+        let mut track = Track::new(0);
+        let mut view = EditView::default();
+        view.press_step(&track, pad(8, 1), 0, 10);
+        view.release_step(&mut track, pad(8, 1), 10 + tap_ticks() + 1);
+        view.press_step(&track, pad(8, 2), 1, 10);
+        view.release_step(&mut track, pad(8, 2), 10 + tap_ticks());
+        assert_eq!(steps_at(&track, &[0]), vec![Step::default()]);
+        assert!(
+            track.current().steps[1].active,
+            "exactly the limit is a tap"
+        );
+    }
+
+    #[test]
+    fn pressing_anything_else_while_a_step_is_held_cancels_its_tap() {
+        let mut track = Track::new(0);
+        let mut view = EditView::default();
+        hold(&mut view, &track, pad(8, 1));
+        view.interrupt();
+        view.release_step(&mut track, pad(8, 1), 0);
+        assert_eq!(steps_at(&track, &[0]), vec![Step::default()], "a button");
+
+        view.press_key(&mut track, pad(1, 1), 100);
+        tap(&mut view, &mut track, pad(8, 1));
+        view.release_key(pad(1, 1));
+        assert_eq!(steps_at(&track, &[0]), vec![Step::default()], "a held key");
+    }
+
+    #[test]
+    fn steps_past_the_track_length_ignore_presses() {
+        let mut track = Track::new(0);
+        track.length = 4;
+        let mut view = EditView::default();
+        tap(&mut view, &mut track, pad(8, 5));
+        assert_eq!(steps_at(&track, &[4]), vec![Step::default()]);
+        hold(&mut view, &track, pad(8, 1));
+        tap(&mut view, &mut track, pad(8, 6));
+        assert_eq!(view.held_step(), Some(0));
+        view.release_step(&mut track, pad(8, 1), 0);
+        assert_eq!(
+            steps_at(&track, &[0]),
+            vec![Step::with(vec![Note::new(C3, 100)])],
+            "step 1 was tapped, not extended"
+        );
+    }
+
+    #[test]
+    fn keys_with_a_step_held_add_notes_at_the_pad_velocity_and_turn_the_step_on() {
+        let mut track = track_with(&[(
+            0,
+            Step {
+                active: false,
+                notes: vec![Note::new(C3, 100)],
+            },
+        )]);
+        let mut view = EditView::default();
+        hold(&mut view, &track, pad(8, 1));
+        assert_eq!(tap_key(&mut view, &mut track, pad(1, 3), 55), Some(E3));
+        view.release_step(&mut track, pad(8, 1), 0);
+        assert_eq!(
+            steps_at(&track, &[0]),
+            vec![Step::with(vec![Note::new(C3, 100), Note::new(E3, 55)])]
+        );
+        assert_eq!(track.last_entered, vec![Note::new(C3, 100)], "unchanged");
+    }
+
+    #[test]
+    fn a_key_already_in_the_held_step_removes_it_silently() {
+        let mut track = track_with(&[(0, Step::with(vec![Note::new(C3, 100)]))]);
+        let mut view = EditView::default();
+        hold(&mut view, &track, pad(8, 1));
+        assert_eq!(view.press_key(&mut track, pad(1, 1), 100), None);
+        let leds = view.leds(&track, HUES[0], None);
+        assert_eq!(pad_colour(&leds, 1, 1), dim(HUES[0]), "not lit as pressed");
+        assert_eq!(view.release_key(pad(1, 1)), None);
+        view.release_step(&mut track, pad(8, 1), 0);
+        assert!(track.current().steps[0].notes.is_empty());
+        let leds = view.leds(&track, HUES[0], None);
+        assert_eq!(pad_colour(&leds, 8, 1), faint(HUES[0]), "now empty");
+    }
+
+    #[test]
+    fn keys_edit_every_held_step_following_the_latest() {
+        let mut track = track_with(&[
+            (0, Step::with(vec![Note::new(E3, 100)])),
+            (1, Step::with(vec![Note::new(C3, 100)])),
+        ]);
+        let mut view = EditView::default();
+        hold(&mut view, &track, pad(8, 1));
+        hold(&mut view, &track, pad(8, 2));
+        hold(&mut view, &track, pad(8, 3));
+        tap_key(&mut view, &mut track, pad(1, 3), 70);
+        assert_eq!(
+            steps_at(&track, &[0, 1, 2]),
+            vec![
+                Step::with(vec![Note::new(E3, 70)]),
+                Step::with(vec![Note::new(C3, 100), Note::new(E3, 70)]),
+                Step::with(vec![Note::new(E3, 70)]),
+            ],
+            "step 3 lacks E3: added everywhere"
+        );
+        view.release_step(&mut track, pad(8, 3), 0);
+        tap_key(&mut view, &mut track, pad(1, 1), 70);
+        assert_eq!(
+            steps_at(&track, &[0, 1]),
+            vec![
+                Step::with(vec![Note::new(E3, 70)]),
+                Step::with(vec![Note::new(E3, 70)]),
+            ],
+            "step 2 has C3: removed everywhere"
+        );
+    }
+
+    #[test]
+    fn keys_with_no_step_held_set_the_last_entered_notes_as_a_chord() {
+        let mut track = Track::new(0);
+        let mut view = EditView::default();
+        assert_eq!(view.press_key(&mut track, pad(1, 3), 30), Some(E3));
+        view.press_key(&mut track, pad(1, 5), 90);
+        view.release_key(pad(1, 3));
+        view.press_key(&mut track, pad(1, 1), 60);
+        assert_eq!(
+            track.last_entered,
+            vec![Note::new(E3, 30), Note::new(G3, 90), Note::new(C3, 60)],
+            "joins while any key is held"
+        );
+        view.release_key(pad(1, 5));
+        view.release_key(pad(1, 1));
+        tap_key(&mut view, &mut track, pad(1, 5), 20);
+        assert_eq!(track.last_entered, vec![Note::new(G3, 20)], "starts anew");
+        assert!(track.current().steps.iter().all(|s| s.notes.is_empty()));
+    }
+
+    #[test]
+    fn hold_a_and_tap_b_extends_a_to_the_end_of_b() {
+        let mut track = track_with(&[(1, Step::with(vec![Note::new(C3, 100), Note::new(E3, 50)]))]);
+        let mut view = EditView::default();
+        hold(&mut view, &track, pad(8, 2));
+        tap(&mut view, &mut track, pad(8, 5));
+        let lengths = |t: &Track| -> Vec<u16> {
+            t.current().steps[1]
+                .notes
+                .iter()
+                .map(|n| n.length)
+                .collect()
+        };
+        assert_eq!(lengths(&track), vec![24, 24], "steps 2–5");
+        tap(&mut view, &mut track, pad(8, 3));
+        assert_eq!(lengths(&track), vec![12, 12], "a nearer B shortens");
+        view.release_step(&mut track, pad(8, 2), 0);
+        assert!(
+            track.current().steps[1].active,
+            "releasing A changes nothing"
+        );
+        assert_eq!(
+            steps_at(&track, &[2, 4]),
+            vec![Step::default(), Step::default()],
+            "B is untouched"
+        );
+    }
+
+    #[test]
+    fn extend_wraps_around_the_loop() {
+        let mut track = track_with(&[(13, Step::with(vec![Note::new(C3, 100)]))]);
+        let mut view = EditView::default();
+        hold(&mut view, &track, pad(7, 6));
+        tap(&mut view, &mut track, pad(8, 2));
+        assert_eq!(
+            track.current().steps[13].notes[0].length,
+            5 * UNITS_PER_STEP,
+            "14, 15, 16, 1, 2"
+        );
+    }
+
+    #[test]
+    fn extending_an_empty_step_uses_the_last_entered_notes() {
+        let mut track = Track::new(0);
+        track.last_entered = vec![Note::new(G3, 80)];
+        let mut view = EditView::default();
+        hold(&mut view, &track, pad(8, 1));
+        tap(&mut view, &mut track, pad(8, 2));
+        assert_eq!(
+            steps_at(&track, &[0]),
+            vec![Step::with(vec![Note {
+                pitch: G3,
+                velocity: 80,
+                length: 2 * UNITS_PER_STEP
+            }])]
+        );
+    }
+
+    #[test]
+    fn extend_turns_a_on_and_applies_to_every_held_step() {
+        let mut track = track_with(&[(
+            0,
+            Step {
+                active: false,
+                notes: vec![Note::new(C3, 100)],
+            },
+        )]);
+        let mut view = EditView::default();
+        hold(&mut view, &track, pad(8, 1));
+        hold(&mut view, &track, pad(8, 2));
+        tap(&mut view, &mut track, pad(8, 4));
+        let s = steps_at(&track, &[0, 1]);
+        assert!(s[0].active);
+        assert_eq!(s[0].notes[0].length, 4 * UNITS_PER_STEP);
+        assert_eq!(s[1].notes[0].length, 3 * UNITS_PER_STEP);
+    }
+
+    #[test]
+    fn holding_two_steps_and_releasing_them_changes_nothing() {
+        let mut track = Track::new(0);
+        let mut view = EditView::default();
+        hold(&mut view, &track, pad(8, 1));
+        hold(&mut view, &track, pad(8, 2));
+        view.release_step(&mut track, pad(8, 2), LONG);
+        view.release_step(&mut track, pad(8, 1), LONG);
+        assert_eq!(
+            steps_at(&track, &[0, 1]),
+            vec![Step::default(), Step::default()]
+        );
+    }
+
+    #[test]
+    fn a_step_pressed_while_another_is_held_is_not_toggled_after_it() {
+        let mut track = Track::new(0);
+        let mut view = EditView::default();
+        hold(&mut view, &track, pad(8, 1));
+        hold(&mut view, &track, pad(8, 2));
+        view.release_step(&mut track, pad(8, 1), LONG);
+        view.release_step(&mut track, pad(8, 2), 0);
+        assert_eq!(
+            steps_at(&track, &[0, 1]),
+            vec![Step::default(), Step::default()]
+        );
     }
 }

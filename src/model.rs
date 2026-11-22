@@ -115,6 +115,8 @@ pub struct Track {
     pub patterns: Vec<Pattern>,
     /// Index into `patterns`.
     pub pattern: usize,
+    /// What tapping an empty step enters.
+    pub last_entered: Vec<Note>,
 }
 
 impl Track {
@@ -127,11 +129,16 @@ impl Track {
             root: 0,
             patterns: vec![Pattern::default(); PATTERNS],
             pattern: 0,
+            last_entered: vec![Note::new(60, 100)],
         }
     }
 
     pub fn current(&self) -> &Pattern {
         &self.patterns[self.pattern]
+    }
+
+    pub fn current_mut(&mut self) -> &mut Pattern {
+        &mut self.patterns[self.pattern]
     }
 
     /// The step playing at `position` ticks since play.
@@ -203,6 +210,7 @@ mod tests {
         assert_eq!(track.step_length, StepLength::Sixteenth);
         assert_eq!(track.scale, Scale::Major);
         assert_eq!(track.root, 0);
+        assert_eq!(track.last_entered, vec![Note::new(60, 100)], "C3");
     }
 
     #[test]
