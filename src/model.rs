@@ -113,8 +113,10 @@ pub struct Track {
     /// Pitch class 0–11; 0 is C.
     pub root: u8,
     pub patterns: Vec<Pattern>,
-    /// Index into `patterns`.
+    /// Index into `patterns` of the playing pattern.
     pub pattern: usize,
+    /// Switches in at the next bar while playing.
+    pub queued: Option<usize>,
     /// What tapping an empty step enters.
     pub last_entered: Vec<Note>,
     /// Silences playback only.
@@ -131,17 +133,42 @@ impl Track {
             root: 0,
             patterns: vec![Pattern::default(); PATTERNS],
             pattern: 0,
+            queued: None,
             last_entered: vec![Note::new(60, 100)],
             muted: false,
         }
     }
 
-    pub fn current(&self) -> &Pattern {
-        &self.patterns[self.pattern]
+    /// Index of the queued pattern, or else the playing one.
+    pub fn edited_index(&self) -> usize {
+        self.queued.unwrap_or(self.pattern)
     }
 
-    pub fn current_mut(&mut self) -> &mut Pattern {
-        &mut self.patterns[self.pattern]
+    pub fn edited(&self) -> &Pattern {
+        &self.patterns[self.edited_index()]
+    }
+
+    pub fn edited_mut(&mut self) -> &mut Pattern {
+        let i = self.edited_index();
+        &mut self.patterns[i]
+    }
+
+    /// Queuing the playing pattern cancels the queue.
+    pub fn queue(&mut self, pattern: usize) {
+        self.queued = (pattern != self.pattern).then_some(pattern);
+    }
+
+    pub fn switch_queued(&mut self) {
+        if let Some(queued) = self.queued.take() {
+            self.pattern = queued;
+        }
+    }
+
+    /// Any step up to the track length holds notes, active or not.
+    pub fn has_notes(&self, pattern: usize) -> bool {
+        self.patterns[pattern].steps[..self.length]
+            .iter()
+            .any(|s| !s.notes.is_empty())
     }
 
     /// The step playing at `position` ticks since play.
@@ -149,11 +176,11 @@ impl Track {
         (position / self.step_length.ticks()) as usize % self.length
     }
 
-    /// The step starting exactly at `position`, if any.
+    /// The step of the playing pattern starting exactly at `position`, if any.
     pub fn step_starting(&self, position: Tick) -> Option<&Step> {
         position
             .is_multiple_of(self.step_length.ticks())
-            .then(|| &self.current().steps[self.playhead(position)])
+            .then(|| &self.patterns[self.pattern].steps[self.playhead(position)])
     }
 }
 
@@ -305,12 +332,47 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_pattern_is_edited_but_plays_only_once_switched() {
+        let mut track = Project::demo().tracks[0].clone();
+        track.queue(2);
+        assert_eq!((track.pattern, track.edited_index()), (0, 2));
+        track.edited_mut().steps[0] = Step::with(vec![Note::new(72, 100)]);
+        assert_eq!(track.step_starting(0).unwrap().notes[0].pitch, 60);
+        track.switch_queued();
+        assert_eq!((track.pattern, track.queued), (2, None));
+        assert_eq!(track.step_starting(0).unwrap().notes[0].pitch, 72);
+    }
+
+    #[test]
+    fn queuing_the_playing_pattern_cancels_the_queue() {
+        let mut track = Track::new(0);
+        track.queue(3);
+        track.queue(0);
+        assert_eq!(track.queued, None);
+        track.switch_queued();
+        assert_eq!(track.pattern, 0);
+    }
+
+    #[test]
+    fn has_notes_counts_inactive_steps_within_the_track_length_only() {
+        let mut track = Track::new(0);
+        assert!(!track.has_notes(0));
+        track.patterns[1].steps[3] = Step {
+            active: false,
+            notes: vec![Note::new(60, 100)],
+        };
+        track.patterns[2].steps[16] = Step::with(vec![Note::new(60, 100)]);
+        assert!(track.has_notes(1));
+        assert!(!track.has_notes(2), "step 17 of 16");
+    }
+
+    #[test]
     fn demo_is_an_arpeggio_on_track_1_and_a_bass_line_on_track_2() {
         let project = Project::demo();
         let track = &project.tracks[0];
         assert_eq!(track.channel, 0);
         assert_eq!(track.length, 8);
-        let pitches: Vec<_> = track.current().steps[..8]
+        let pitches: Vec<_> = track.edited().steps[..8]
             .iter()
             .map(|s| s.notes.iter().map(|n| n.pitch).collect::<Vec<_>>())
             .collect();
@@ -327,11 +389,11 @@ mod tests {
                 vec![]
             ]
         );
-        assert!(!track.current().steps[7].active);
+        assert!(!track.edited().steps[7].active);
         let bass = &project.tracks[1];
         assert_eq!(bass.channel, 1);
         assert_eq!((bass.length, bass.step_length), (6, StepLength::Eighth));
-        let pitches: Vec<_> = bass.current().steps[..6]
+        let pitches: Vec<_> = bass.edited().steps[..6]
             .iter()
             .map(|s| s.notes[0].pitch)
             .collect();

@@ -164,12 +164,12 @@ impl EditView {
         let pitch = self.pitch(track, pad)?;
         if let Some(latest) = self.held_step() {
             self.interrupt();
-            let remove = track.current().steps[latest]
+            let remove = track.edited().steps[latest]
                 .notes
                 .iter()
                 .any(|n| n.pitch == pitch);
             for held in &self.held_steps {
-                let step = &mut track.current_mut().steps[held.step];
+                let step = &mut track.edited_mut().steps[held.step];
                 if remove {
                     step.notes.retain(|n| n.pitch != pitch);
                 } else {
@@ -255,7 +255,7 @@ impl EditView {
         step: usize,
         playhead: Option<usize>,
     ) -> LedColour {
-        let s = &track.current().steps[step];
+        let s = &track.edited().steps[step];
         let loudest = s.notes.iter().map(|n| n.velocity).max();
         if self.held_steps.iter().any(|h| h.step == step) {
             held_step(hue)
@@ -277,14 +277,14 @@ impl EditView {
             return OFF;
         };
         let loudest = |step: Option<usize>| {
-            let s = &track.current().steps[step?];
+            let s = &track.edited().steps[step?];
             s.notes
                 .iter()
                 .filter(|n| n.pitch == pitch)
                 .map(|n| n.velocity)
                 .max()
         };
-        let playing = playhead.filter(|p| track.current().steps[*p].active);
+        let playing = playhead.filter(|p| track.edited().steps[*p].active);
         if self.pressed_keys.iter().any(|(_, p, _)| *p == pitch) {
             PRESSED_KEY
         } else if let Some(velocity) = loudest(self.held_step()) {
@@ -302,7 +302,7 @@ impl EditView {
 /// Turns a step with notes on or off; an empty step gets the last-entered notes.
 fn toggle(track: &mut Track, step: usize) {
     let notes = track.last_entered.clone();
-    let s = &mut track.current_mut().steps[step];
+    let s = &mut track.edited_mut().steps[step];
     if s.notes.is_empty() {
         s.notes = notes;
         s.active = true;
@@ -316,7 +316,7 @@ fn extend(track: &mut Track, from: usize, to: usize) {
     let steps = (to + track.length - from) % track.length + 1;
     let length = steps as u16 * UNITS_PER_STEP;
     let notes = track.last_entered.clone();
-    let s = &mut track.current_mut().steps[from];
+    let s = &mut track.edited_mut().steps[from];
     if s.notes.is_empty() {
         s.notes = notes;
     }
@@ -711,7 +711,7 @@ mod tests {
     fn steps_at(track: &Track, steps: &[usize]) -> Vec<Step> {
         steps
             .iter()
-            .map(|s| track.current().steps[*s].clone())
+            .map(|s| track.edited().steps[*s].clone())
             .collect()
     }
 
@@ -782,10 +782,7 @@ mod tests {
         view.press_step(&track, pad(8, 2), 1, 10);
         view.release_step(&mut track, pad(8, 2), 10 + tap_ticks());
         assert_eq!(steps_at(&track, &[0]), vec![Step::default()]);
-        assert!(
-            track.current().steps[1].active,
-            "exactly the limit is a tap"
-        );
+        assert!(track.edited().steps[1].active, "exactly the limit is a tap");
     }
 
     #[test]
@@ -851,7 +848,7 @@ mod tests {
         assert_eq!(pad_colour(&leds, 1, 1), dim(HUES[0]), "not lit as pressed");
         assert_eq!(view.release_key(pad(1, 1)), None);
         view.release_step(&mut track, pad(8, 1), 0);
-        assert!(track.current().steps[0].notes.is_empty());
+        assert!(track.edited().steps[0].notes.is_empty());
         let leds = view.leds(&track, HUES[0], None);
         assert_eq!(pad_colour(&leds, 8, 1), faint(HUES[0]), "now empty");
     }
@@ -905,7 +902,7 @@ mod tests {
         view.release_key(pad(1, 1));
         tap_key(&mut view, &mut track, pad(1, 5), 20);
         assert_eq!(track.last_entered, vec![Note::new(G3, 20)], "starts anew");
-        assert!(track.current().steps.iter().all(|s| s.notes.is_empty()));
+        assert!(track.edited().steps.iter().all(|s| s.notes.is_empty()));
     }
 
     #[test]
@@ -915,18 +912,14 @@ mod tests {
         hold(&mut view, &track, pad(8, 2));
         tap(&mut view, &mut track, pad(8, 5));
         let lengths = |t: &Track| -> Vec<u16> {
-            t.current().steps[1]
-                .notes
-                .iter()
-                .map(|n| n.length)
-                .collect()
+            t.edited().steps[1].notes.iter().map(|n| n.length).collect()
         };
         assert_eq!(lengths(&track), vec![24, 24], "steps 2–5");
         tap(&mut view, &mut track, pad(8, 3));
         assert_eq!(lengths(&track), vec![12, 12], "a nearer B shortens");
         view.release_step(&mut track, pad(8, 2), 0);
         assert!(
-            track.current().steps[1].active,
+            track.edited().steps[1].active,
             "releasing A changes nothing"
         );
         assert_eq!(
@@ -943,7 +936,7 @@ mod tests {
         hold(&mut view, &track, pad(7, 6));
         tap(&mut view, &mut track, pad(8, 2));
         assert_eq!(
-            track.current().steps[13].notes[0].length,
+            track.edited().steps[13].notes[0].length,
             5 * UNITS_PER_STEP,
             "14, 15, 16, 1, 2"
         );
