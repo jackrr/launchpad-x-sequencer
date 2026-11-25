@@ -47,7 +47,7 @@ Smoke-tested 2026-11-22: rows marked ✓ passed.
 One pass through the whole design, to catch anything that is correct in isolation but awkward in use.
 
 - [ ] Edit: tap empty step enters last-entered notes; tap active step turns it off keeping notes; hold step + keys adds/removes; hold A + tap B extends (also across the loop wrap); keys alone play live and set the chord.
-- [ ] ← / → paging at length > 32; ↑ / ↓ octave, arrows dim out at the limits.
+- [ ] ← / → paging at length > 32; ↑ / ↓ octave, arrows dim out at the limits; away from home the outward arrow is green, yellow, orange, then red at 4+ octaves.
 - [ ] Tracks: right column selects; Shift + tap mutes; muted button faint grey; track button white while sounding.
 - [ ] Pattern view (Note): tap queues for the next bar while playing, switches at once while stopped; tapping the playing pattern cancels a queue; Stop applies queued patterns.
 - [ ] Copy (Shift + hold source, tap targets) for steps, patterns and tracks; clear (Shift + tap) for steps and patterns.

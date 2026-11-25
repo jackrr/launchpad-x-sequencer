@@ -1164,6 +1164,11 @@ mod tests {
             h.sim.led(Control::Button(Button::Up)),
             crate::edit_view::ARROW
         );
+        assert_eq!(
+            h.sim.led(Control::Button(Button::Down)),
+            crate::edit_view::OCTAVE_AWAY[0],
+            "an octave down: ▼ is green"
+        );
     }
 
     #[test]

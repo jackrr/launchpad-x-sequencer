@@ -22,6 +22,13 @@ pub const PRESSED_KEY: LedColour = LedColour::Rgb(127, 127, 127);
 pub const SCALE_KEY: LedColour = LedColour::Rgb(12, 12, 12);
 pub const INACTIVE_STEP: LedColour = LedColour::Rgb(20, 20, 20);
 pub const ARROW: LedColour = LedColour::Static(1);
+/// The octave arrow pointing away from home, by octaves from it: green, yellow, orange, red.
+pub const OCTAVE_AWAY: [LedColour; 4] = [
+    LedColour::Static(21),
+    LedColour::Static(13),
+    LedColour::Static(9),
+    LedColour::Static(5),
+];
 pub const OFF: LedColour = LedColour::Static(0);
 /// Brightness in 1/1000.
 const DIM: u32 = 150;
@@ -310,12 +317,22 @@ impl EditView {
             })
             .collect();
         let lit = |on: bool| if on { ARROW } else { OFF };
+        let octave = |by: i8| {
+            if !self.can_shift(track, by) {
+                OFF
+            } else if self.octave * by > 0 {
+                let away = usize::from(self.octave.unsigned_abs()).min(OCTAVE_AWAY.len());
+                OCTAVE_AWAY[away - 1]
+            } else {
+                ARROW
+            }
+        };
         leds.extend(
             [
                 (Button::Left, lit(self.page > 0)),
                 (Button::Right, lit(self.page + 1 < pages(track))),
-                (Button::Up, lit(self.can_shift(track, 1))),
-                (Button::Down, lit(self.can_shift(track, -1))),
+                (Button::Up, octave(1)),
+                (Button::Down, octave(-1)),
             ]
             .map(|(button, colour)| Led {
                 control: Control::Button(button),
@@ -610,6 +627,46 @@ mod tests {
         assert_eq!(view.pitch(&track, pad(4, 8)), Some(note("E-2")));
         let leds = view.leds(&track, HUES[0], None);
         assert_eq!(colour(&leds, Control::Button(Button::Down)), OFF);
+    }
+
+    #[test]
+    fn the_octave_arrow_pointing_away_from_home_is_coloured_by_distance() {
+        let mut view = EditView::default();
+        let track = Track::new(0);
+        let arrows = |view: &EditView| {
+            let leds = view.leds(&track, HUES[0], None);
+            (
+                colour(&leds, Control::Button(Button::Up)),
+                colour(&leds, Control::Button(Button::Down)),
+            )
+        };
+        assert_eq!(arrows(&view), (ARROW, ARROW), "home");
+        let [green, yellow, orange, red] = OCTAVE_AWAY;
+        for expected in [green, yellow, orange, red] {
+            view.arrow(&track, Button::Up);
+            assert_eq!(arrows(&view), (expected, ARROW), "+{}", view.octave());
+        }
+        view.arrow(&track, Button::Up);
+        assert_eq!(arrows(&view), (OFF, ARROW), "+5 is the top: no ▲");
+        for _ in 0..5 {
+            view.arrow(&track, Button::Down);
+        }
+        assert_eq!(arrows(&view), (ARROW, ARROW), "home again");
+        for expected in [green, yellow, orange, red, red, red] {
+            view.arrow(&track, Button::Down);
+            assert_eq!(arrows(&view), (ARROW, expected), "{}", view.octave());
+        }
+        view.arrow(&track, Button::Down);
+        assert_eq!(arrows(&view), (ARROW, OFF), "-7 is the bottom: no ▼");
+    }
+
+    #[test]
+    fn octave_arrows_are_green_yellow_orange_red() {
+        assert_eq!(
+            OCTAVE_AWAY,
+            [21, 13, 9, 5].map(LedColour::Static),
+            "the palette entries of the track hues"
+        );
     }
 
     #[test]
