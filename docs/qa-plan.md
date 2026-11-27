@@ -60,15 +60,15 @@ One pass through the whole design, to catch anything that is correct in isolatio
 
 Needs the USB-MIDI cable: plug marked OUT into the GR-1's MIDI IN. Config: one `[[output]]` with the cable's port name and `profile = "gr1"`. Read `docs/gr1-midi.md` first.
 
-- [ ] Output connects; the TUI shows it connected. Unplug/replug the cable: one log line each; clock resumes without a Start.
+- [x] Output connects; the TUI shows it connected. Unplug/replug the cable: one log line each; clock resumes without a Start.
 - [ ] GR-1 follows MIDI clock: its tempo display matches the sequencer BPM; Start/Stop follow Session.
-- [ ] Tracks 1–4 play GR-1 parts 1–4 in multitimbral mode, each on its own channel.
-- [ ] Stop silences everything (all-notes-off); no hung notes after stop, mute, channel change or cable replug.
-- [ ] Each fader moves the right GR-1 parameter: position (NRPN), tune (NRPN), density CC3, grain size CC4, spray CC5.
-- [ ] CCs/NRPNs on one part's channel affect only that part.
-- [ ] Tune: −12/−7/−5/0/+5/+7/+12 sound like those intervals (14-bit centre 8192, 682.67 per semitone). Adjust the profile if not.
-- [ ] A lock is heard on its step only, then the base value returns.
-- [ ] Probability: a 50% step plays about half its loops.
+- [x] Tracks 1–4 play GR-1 parts 1–4 in multitimbral mode, each on its own channel.
+- [x] Stop silences everything (all-notes-off); no hung notes after stop, mute, channel change or cable replug.
+- [x] Each fader moves the right GR-1 parameter: position (NRPN), tune (NRPN), density CC3, grain size CC4, spray CC5.
+- [x] CCs/NRPNs on one part's channel affect only that part.
+- [x] Tune: −12/−7/−5/0/+5/+7/+12 sound like those intervals (14-bit centre 8192, 682.67 per semitone). Adjust the profile if not.
+- [x] A lock is heard on its step only, then the base value returns.
+- [x] Probability: a 50% step plays about half its loops.
 - [ ] Lock lag (JAC-108): lock all five CC parameters on the same step on all four tracks; measure the delay of that step against an unlocked one (record both, e.g. into a DAW). Expect ~60–75 ms worst case; decide on the USB bridge from the number.
 - [ ] Note timing over DIN: a dense 4-track 1/16 chord pattern at 160 BPM shows no audible flam beyond the DIN estimate.
 
