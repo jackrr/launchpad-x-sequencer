@@ -48,10 +48,19 @@ pub enum Cc {
     Density,
     Grain,
     Spray,
+    /// Patch volume.
+    Volume,
 }
 
 impl Cc {
-    pub const ALL: [Cc; 5] = [Cc::Tune, Cc::Position, Cc::Density, Cc::Grain, Cc::Spray];
+    pub const ALL: [Cc; 6] = [
+        Cc::Tune,
+        Cc::Position,
+        Cc::Density,
+        Cc::Grain,
+        Cc::Spray,
+        Cc::Volume,
+    ];
 }
 
 /// The tune value for `semitones`, −12 to +12.

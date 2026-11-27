@@ -6,6 +6,7 @@ use crate::clock::{PPQN, Tick, Ticked};
 use crate::launchpad::{Button, Control, LedColour, Pad};
 use crate::midi_port::{MemoryPort, MidiError, MidiPort};
 use crate::model::Project;
+use crate::profile::Profile;
 use crate::simulator::Simulator;
 
 const REALTIME: [u8; 4] = [0xF8, 0xFA, 0xFB, 0xFC];
@@ -205,7 +206,13 @@ impl Harness {
         let recorders: Vec<RecordingPort> = (0..outputs).map(|_| clock.recording_port()).collect();
         let (app_outputs, output_plugs) =
             recorders.iter().map(|r| Pluggable::new(r.clone())).unzip();
-        let mut app = Sequencer::start(app_launchpad, app_outputs, project).unwrap();
+        let mut app = Sequencer::start(
+            app_launchpad,
+            app_outputs,
+            vec![Profile::gr1(); outputs],
+            project,
+        )
+        .unwrap();
         app.seed(1);
         let mut harness = Harness {
             sim: Simulator::new(device),

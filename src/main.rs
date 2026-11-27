@@ -119,10 +119,7 @@ fn start<L: MidiPort + Send + 'static>(
     project: Project,
     saver: &Saver,
 ) -> Result<Runner, String> {
-    let mut app = Sequencer::start(launchpad, outputs, project).map_err(|e| e.to_string())?;
-    for (port, profile) in profiles.into_iter().enumerate() {
-        app.set_profile(port, profile).map_err(|e| e.to_string())?;
-    }
+    let app = Sequencer::start(launchpad, outputs, profiles, project).map_err(|e| e.to_string())?;
     let changes = saver.sender();
     Ok(Runner::spawn(app, move |p| {
         let _ = changes.send(p);

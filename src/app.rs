@@ -151,15 +151,22 @@ pub struct Sequencer<L: MidiPort, I: MidiPort> {
 }
 
 impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
-    /// Needs at least one output. Tracks sending to a port past the last output move to it.
-    pub fn start(launchpad: L, outputs: Vec<I>, mut project: Project) -> Result<Self, MidiError> {
+    /// Needs at least one output, each with a profile. Tracks sending to a port past the last
+    /// output move to it. Sends every base value.
+    pub fn start(
+        launchpad: L,
+        outputs: Vec<I>,
+        profiles: Vec<Profile>,
+        mut project: Project,
+    ) -> Result<Self, MidiError> {
         assert!(!outputs.is_empty(), "no outputs");
+        assert_eq!(outputs.len(), profiles.len(), "a profile per output");
         for track in &mut project.tracks {
             track.port = track.port.min(outputs.len() - 1);
         }
         let mut sequencer = Sequencer {
             launchpad,
-            profiles: vec![Profile::gr1(); outputs.len()],
+            profiles,
             outputs,
             scheduler: Scheduler::new(),
             reported: project.clone(),
@@ -183,6 +190,9 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
             rng: Rng::from_time(),
         };
         sequencer.relaunch()?;
+        for port in 0..sequencer.outputs.len() {
+            sequencer.send_bases(port)?;
+        }
         Ok(sequencer)
     }
 
@@ -221,6 +231,7 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
         for port in 0..self.outputs.len() {
             if self.outputs[port].take_reconnected() {
                 self.reconnect_output(port);
+                self.send_bases(port)?;
             }
         }
         Ok(())
@@ -230,6 +241,27 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
     fn reconnect_output(&mut self, port: usize) {
         self.scheduler.forget_port(port);
         self.cc_sent.retain(|&(p, _, _), _| p != port);
+    }
+
+    /// Sends every base value of the tracks on `port`.
+    fn send_bases(&mut self, port: usize) -> Result<(), MidiError> {
+        let profile = &self.profiles[port];
+        for track in self.project.tracks.iter().filter(|t| t.port == port) {
+            let mut message = vec![0xB0 | track.channel];
+            for cc in Cc::ALL {
+                let (Some(value), Some(mapping)) = (track.base[cc as usize], profile.mapping(cc))
+                else {
+                    continue;
+                };
+                self.cc_sent
+                    .insert((port, track.channel, cc), mapping.wire(value));
+                message.extend(mapping.data(value));
+            }
+            if message.len() > 1 {
+                self.outputs[port].send(&message)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn view(&self) -> &EditView {
@@ -261,9 +293,11 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
         self.rng = Rng(seed.max(1));
     }
 
-    /// Every port starts with the GR-1 profile.
+    /// Resends the port's base values under the new profile.
     pub fn set_profile(&mut self, port: usize, profile: Profile) -> Result<(), MidiError> {
         self.profiles[port] = profile;
+        self.cc_sent.retain(|&(p, _, _), _| p != port);
+        self.send_bases(port)?;
         self.draw()
     }
 
@@ -1486,8 +1520,13 @@ mod tests {
     fn only_changed_leds_are_sent() {
         let (app_port, mut device) = MemoryPort::pair();
         let clock = FakeClock::new();
-        let mut app =
-            Sequencer::start(app_port, vec![clock.recording_port()], arpeggio_project()).unwrap();
+        let mut app = Sequencer::start(
+            app_port,
+            vec![clock.recording_port()],
+            vec![Profile::gr1()],
+            arpeggio_project(),
+        )
+        .unwrap();
         let first = led_messages(&mut device);
         assert_eq!(
             first.iter().map(Vec::len).sum::<usize>(),
@@ -2265,11 +2304,7 @@ mod tests {
             }
         );
         assert_eq!(h.sim.led(CUSTOM), PARAMS_LIT);
-        assert_eq!(
-            led(&h, 6, 1),
-            by_velocity(HUE, 127),
-            "step 4's velocity 100 reaches 91"
-        );
+        assert_eq!(led(&h, 6, 1), OFF, "volume unset");
         assert_eq!(led(&h, 7, 1), OFF);
         assert_eq!(led(&h, 2, 2), OFF, "tune unset");
         assert_eq!(
@@ -2452,7 +2487,7 @@ mod tests {
             vec![
                 Note {
                     pitch: note("C3"),
-                    velocity: 1,
+                    velocity: 100,
                     length: 12
                 },
                 Note::new(note("E3"), 127)
@@ -2540,11 +2575,36 @@ mod tests {
         project.tracks[0].base[Cc::Tune as usize] = Some(0);
         project.tracks[0].base[Cc::Density as usize] = Some(16383);
         let mut h = Harness::with(project);
+        h.instrument.clear();
         let profile = Profile::parse("name = \"x\"\ndensity = { cc = 74 }").unwrap();
         h.app.set_profile(0, profile).unwrap();
+        assert_eq!(
+            ccs(&h),
+            vec![(0, cc(1, 74, 127))],
+            "resent under the new profile"
+        );
         h.session();
         h.advance(48);
-        assert_eq!(ccs(&h), vec![(1, cc(1, 74, 127))]);
+        assert_eq!(ccs(&h), vec![(0, cc(1, 74, 127))]);
+    }
+
+    #[test]
+    fn start_sends_every_tracks_base_values_to_its_port_once() {
+        let mut project = arpeggio_project();
+        project.tracks[0].base[Cc::Density as usize] = Some(MAX_VALUE);
+        project.tracks[0].base[Cc::Grain as usize] = Some(0);
+        project.tracks[1].port = 1;
+        project.tracks[1].base[Cc::Spray as usize] = Some(MAX_VALUE);
+        let mut h = Harness::with_outputs(project, 2);
+        let channel_2 = h.app.project().tracks[1].channel + 1;
+        assert_eq!(ccs(&h), vec![(0, vec![0xB0, 3, 127, 4, 0])]);
+        assert_eq!(
+            h.outputs[1].sent_without_clock(),
+            vec![(0, cc(channel_2, 5, 127))]
+        );
+        h.session();
+        h.advance(48);
+        assert_eq!(ccs(&h).len(), 1, "unchanged values are not resent on play");
     }
 
     fn open_global(h: &mut Harness) {
@@ -2781,9 +2841,9 @@ mod tests {
         assert_eq!(
             sent,
             [
-                (1, cc(1, 3, 127)),
+                (0, cc(1, 3, 127)),
                 (1, note_on(1, note("C3"), 100)),
-                (25, cc(1, 3, 127)),
+                (10, cc(1, 3, 127)),
                 (25, note_on(1, note("E3"), 100)),
             ],
             "no note-off for C3 after the replug"
@@ -3008,9 +3068,9 @@ mod guide_tests {
         h.tap_button(Button::Custom);
         let g = h.app.guide();
         assert_eq!(g.mode, "Params: track base");
-        assert_eq!(at(&g, 2, 1), ("Vel", "18"));
-        assert_eq!(at(&g, 8, 1), ("Vel", "127"));
-        assert_eq!(at(&g, 1, 1), ("Vel", "1"));
+        assert_eq!(at(&g, 2, 1), ("Vol", "14%"));
+        assert_eq!(at(&g, 8, 1), ("Vol", "100%"));
+        assert_eq!(at(&g, 1, 1), ("Vol", "0%"));
         assert_eq!(at(&g, 8, 2), ("Tune", "+12"));
         assert_eq!(at(&g, 4, 2), ("Tune", "-5"));
         assert_eq!(at(&g, 1, 2), ("", ""), "no clear for base tune");
@@ -3019,7 +3079,7 @@ mod guide_tests {
         assert_eq!(at(&g, 2, 7), ("Len", "1/3"));
         assert_eq!(at(&g, 5, 8), ("Prob", "50%"));
         assert_eq!(button(&g, Button::Up), ("", ""));
-        assert!(has(&g, "Velocity    100"), "{:?}", g.status);
+        assert!(has(&g, "Volume      unset"), "{:?}", g.status);
         assert!(has(&g, "Position    unset"));
         assert!(has(&g, "Length      1 steps"));
         assert!(has(&g, "Probability 100%"));
@@ -3046,7 +3106,7 @@ mod guide_tests {
         let g = h.app.guide();
         assert_eq!(g.mode, "Params: step 2 note E3");
         assert_eq!(at(&g, 1, 3), ("Pos", "clear"));
-        assert_eq!(at(&g, 1, 1), ("Vel", "1"));
+        assert_eq!(at(&g, 1, 1), ("Vol", "clear"));
         assert!(has(&g, "Position    0% (locked)"), "{:?}", g.status);
         assert!(has(&g, "Grain       100% (base)"));
         assert!(has(&g, "Probability 100% (base)"));

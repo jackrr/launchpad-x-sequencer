@@ -9,6 +9,7 @@ use launchpad_sequencer::clock::{PPQN, TICKS_PER_CLOCK};
 use launchpad_sequencer::launchpad::{Button, Input};
 use launchpad_sequencer::midi_port::{MemoryPort, MidiError, MidiPort};
 use launchpad_sequencer::model::Project;
+use launchpad_sequencer::profile::Profile;
 use launchpad_sequencer::runner::Runner;
 
 /// Records when each clock byte is sent.
@@ -38,6 +39,7 @@ fn main() {
     let app = Sequencer::start(
         app_launchpad,
         vec![Stamps(Arc::clone(&stamps))],
+        vec![Profile::gr1()],
         Project::demo(),
     )
     .unwrap();

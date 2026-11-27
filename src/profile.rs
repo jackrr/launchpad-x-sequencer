@@ -91,6 +91,7 @@ impl Profile {
             (Cc::Density, file.density),
             (Cc::Grain, file.grain),
             (Cc::Spray, file.spray),
+            (Cc::Volume, file.volume),
         ];
         let mut mappings = [None; Cc::ALL.len()];
         for (cc, entry) in entries {
@@ -117,6 +118,7 @@ struct File {
     density: Option<Entry>,
     grain: Option<Entry>,
     spray: Option<Entry>,
+    volume: Option<Entry>,
 }
 
 #[derive(Deserialize)]
@@ -154,8 +156,9 @@ mod tests {
                 Some(Mapping::Cc(3)),
                 Some(Mapping::Cc(4)),
                 Some(Mapping::Cc(5)),
+                Some(Mapping::Cc(7)),
             ],
-            "tune, position, density, grain, spray"
+            "tune, position, density, grain, spray, volume"
         );
     }
 
@@ -164,7 +167,7 @@ mod tests {
         let generic = Profile::generic();
         assert_eq!(
             Cc::ALL.map(|cc| generic.mapping(cc)),
-            [20, 16, 17, 18, 19].map(|n| Some(Mapping::Cc(n)))
+            [20, 16, 17, 18, 19, 7].map(|n| Some(Mapping::Cc(n)))
         );
     }
 

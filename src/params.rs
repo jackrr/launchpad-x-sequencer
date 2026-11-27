@@ -11,7 +11,6 @@ pub const LOCKED: LedColour = LedColour::Rgb(20, 20, 20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fader {
-    Velocity,
     Cc(Cc),
     /// In 1/`UNITS_PER_STEP` of a step.
     Length,
@@ -21,7 +20,7 @@ pub enum Fader {
 
 /// Left to right.
 pub const FADERS: [Fader; 8] = [
-    Fader::Velocity,
+    Fader::Cc(Cc::Volume),
     Fader::Cc(Cc::Tune),
     Fader::Cc(Cc::Position),
     Fader::Cc(Cc::Density),
@@ -31,7 +30,6 @@ pub const FADERS: [Fader; 8] = [
     Fader::Probability,
 ];
 
-const MIDI_LEVELS: [i16; 7] = [18, 36, 54, 73, 91, 109, 127];
 /// n/7 of `MAX_VALUE`.
 const CC_LEVELS: [i16; 7] = [2340, 4681, 7021, 9362, 11702, 14042, 16383];
 const TUNE_SEMITONES: [i16; 7] = [-12, -7, -5, 0, 5, 7, 12];
@@ -42,7 +40,6 @@ impl Fader {
         match self {
             Fader::Cc(Cc::Tune) => TUNE_SEMITONES.map(tune),
             Fader::Cc(_) => CC_LEVELS,
-            Fader::Velocity => MIDI_LEVELS,
             Fader::Length => [2, 3, 6, 12, 24, 48, 96],
             Fader::Probability => [10, 25, 33, 50, 66, 75, 100],
         }
@@ -50,7 +47,7 @@ impl Fader {
 
     pub fn min(self) -> i16 {
         match self {
-            Fader::Velocity | Fader::Length => 1,
+            Fader::Length => 1,
             Fader::Cc(_) | Fader::Probability => 0,
         }
     }
@@ -58,7 +55,6 @@ impl Fader {
     pub fn max(self) -> i16 {
         match self {
             Fader::Cc(_) => MAX_VALUE,
-            Fader::Velocity => 127,
             Fader::Length => (MAX_STEPS as u16 * UNITS_PER_STEP) as i16,
             Fader::Probability => 100,
         }
@@ -72,7 +68,6 @@ impl Fader {
             (Fader::Cc(_), false) => 128,
             (Fader::Cc(_), true) => 1024,
             (_, false) => 1,
-            (Fader::Velocity, true) => 8,
             (Fader::Length, true) => UNITS_PER_STEP as i16,
             (Fader::Probability, true) => 10,
         }
@@ -80,7 +75,7 @@ impl Fader {
 
     pub fn short(self) -> &'static str {
         match self {
-            Fader::Velocity => "Vel",
+            Fader::Cc(Cc::Volume) => "Vol",
             Fader::Cc(Cc::Tune) => "Tune",
             Fader::Cc(Cc::Position) => "Pos",
             Fader::Cc(Cc::Density) => "Dens",
@@ -93,7 +88,7 @@ impl Fader {
 
     pub fn name(self) -> &'static str {
         match self {
-            Fader::Velocity => "Velocity",
+            Fader::Cc(Cc::Volume) => "Volume",
             Fader::Cc(Cc::Tune) => "Tune",
             Fader::Cc(Cc::Position) => "Position",
             Fader::Cc(Cc::Density) => "Density",
@@ -112,7 +107,6 @@ impl Fader {
                 let max = i32::from(MAX_VALUE);
                 format!("{}%", (i32::from(value) * 100 + max / 2) / max)
             }
-            Fader::Velocity => value.to_string(),
             Fader::Length => crate::guide::steps(value.max(0) as u16),
             Fader::Probability => format!("{value}%"),
         }
@@ -130,7 +124,7 @@ impl Fader {
     fn start(self) -> Option<i16> {
         match self {
             Fader::Cc(_) => Some(CENTRE),
-            Fader::Velocity | Fader::Length | Fader::Probability => None,
+            Fader::Length | Fader::Probability => None,
         }
     }
 }
@@ -141,7 +135,7 @@ pub enum Target {
     /// The track's base values and last-entered notes.
     #[default]
     Base,
-    /// The latest step drives the faders. With a `note`, velocity and length edit that note only.
+    /// The latest step drives the faders. With a `note`, length edits that note only.
     Steps { steps: Vec<usize>, note: Option<u8> },
 }
 
@@ -214,7 +208,6 @@ impl ParamPage {
         match &self.target {
             Target::Base => {
                 match fader {
-                    Fader::Velocity => set_velocity(track.last_entered.iter_mut(), level),
                     Fader::Length => set_length(track.last_entered.iter_mut(), level),
                     Fader::Cc(cc) => {
                         track.base[cc as usize] = Some(level);
@@ -228,7 +221,6 @@ impl ParamPage {
                 for &i in steps {
                     let step = &mut track.edited_mut().steps[i];
                     match fader {
-                        Fader::Velocity => set_velocity(notes(step, *note), level),
                         Fader::Length => set_length(notes(step, *note), level),
                         Fader::Cc(cc) => step.locks[cc as usize] = value,
                         Fader::Probability => step.probability = value.map(|v| v as u8),
@@ -241,11 +233,9 @@ impl ParamPage {
 
     pub fn shown(&self, track: &Track, fader: Fader) -> Shown {
         let set = |v: Option<i16>| v.map_or(Shown::Unset, Shown::Set);
-        let loudest = |ns: &[Note]| ns.iter().map(|n| i16::from(n.velocity)).max();
         let longest = |ns: &[Note]| ns.iter().map(|n| n.length as i16).max();
         match &self.target {
             Target::Base => match fader {
-                Fader::Velocity => set(loudest(&track.last_entered)),
                 Fader::Length => set(longest(&track.last_entered)),
                 Fader::Cc(cc) => set(track.base[cc as usize]),
                 Fader::Probability => Shown::Set(i16::from(track.probability)),
@@ -259,7 +249,6 @@ impl ParamPage {
                     .copied()
                     .collect();
                 match fader {
-                    Fader::Velocity => set(loudest(&selected)),
                     Fader::Length => set(longest(&selected)),
                     Fader::Cc(cc) => match (step.locks[cc as usize], track.base[cc as usize]) {
                         (Some(v), _) => Shown::Set(v),
@@ -283,7 +272,7 @@ impl ParamPage {
         match fader {
             Fader::Cc(cc) => step.locks[cc as usize].is_some(),
             Fader::Probability => step.probability.is_some(),
-            Fader::Velocity | Fader::Length => false,
+            Fader::Length => false,
         }
     }
 
@@ -332,9 +321,7 @@ impl ParamPage {
             }
             let value = match (pad.row(), &self.target, fader) {
                 (1, Target::Base, Fader::Cc(Cc::Tune)) => continue,
-                (1, Target::Base, _) | (1, _, Fader::Velocity | Fader::Length) => {
-                    fader.format(fader.min())
-                }
+                (1, Target::Base, _) | (1, _, Fader::Length) => fader.format(fader.min()),
                 (1, _, _) => "clear".to_string(),
                 (row, ..) => fader.format(fader.levels()[usize::from(row - 2)]),
             };
@@ -343,7 +330,7 @@ impl ParamPage {
         if let Some(fader) = self.touched.filter(|f| is_mapped(profile, *f)) {
             let by = fader.nudge(shift);
             let by = match fader {
-                Fader::Cc(Cc::Tune) | Fader::Velocity => by.to_string(),
+                Fader::Cc(Cc::Tune) => by.to_string(),
                 Fader::Probability => format!("{by}%"),
                 Fader::Cc(_) => format!("{:.1}%", f64::from(by) * 100.0 / f64::from(MAX_VALUE)),
                 Fader::Length => crate::guide::steps(by as u16),
@@ -410,7 +397,7 @@ impl ParamPage {
 fn is_mapped(profile: &Profile, fader: Fader) -> bool {
     match fader {
         Fader::Cc(cc) => profile.mapping(cc).is_some(),
-        Fader::Velocity | Fader::Length | Fader::Probability => true,
+        Fader::Length | Fader::Probability => true,
     }
 }
 
@@ -418,18 +405,6 @@ fn notes(step: &mut Step, note: Option<u8>) -> impl Iterator<Item = &mut Note> {
     step.notes
         .iter_mut()
         .filter(move |n| note.is_none_or(|p| n.pitch == p))
-}
-
-/// The loudest note goes to `velocity` and the rest scale with it.
-fn set_velocity<'a>(notes: impl Iterator<Item = &'a mut Note>, velocity: i16) {
-    let mut notes: Vec<&mut Note> = notes.collect();
-    let Some(loudest) = notes.iter().map(|n| i32::from(n.velocity)).max() else {
-        return;
-    };
-    for note in &mut notes {
-        let scaled = (i32::from(note.velocity) * i32::from(velocity) + loudest / 2) / loudest;
-        note.velocity = scaled.clamp(1, 127) as u8;
-    }
 }
 
 fn set_length<'a>(notes: impl Iterator<Item = &'a mut Note>, length: i16) {
@@ -448,7 +423,7 @@ mod tests {
     }
 
     const HUE: u8 = HUES[0];
-    const VELOCITY: u8 = 1;
+    const VOLUME: u8 = 1;
     const TUNE: u8 = 2;
     const POSITION: u8 = 3;
     const DENSITY: u8 = 4;
@@ -502,11 +477,11 @@ mod tests {
     }
 
     #[test]
-    fn faders_run_velocity_tune_position_density_grain_spray_length_probability() {
+    fn faders_run_volume_tune_position_density_grain_spray_length_probability() {
         assert_eq!(
             FADERS,
             [
-                Fader::Velocity,
+                Fader::Cc(Cc::Volume),
                 Fader::Cc(Cc::Tune),
                 Fader::Cc(Cc::Position),
                 Fader::Cc(Cc::Density),
@@ -531,11 +506,7 @@ mod tests {
                 .collect()
         };
         let set = |vs: &[i16]| -> Vec<Shown> { vs.iter().map(|v| Shown::Set(*v)).collect() };
-        assert_eq!(
-            at(&mut page, &mut track, VELOCITY),
-            set(&[18, 36, 54, 73, 91, 109, 127])
-        );
-        for col in [POSITION, DENSITY, 5, SPRAY] {
+        for col in [VOLUME, POSITION, DENSITY, 5, SPRAY] {
             assert_eq!(
                 at(&mut page, &mut track, col),
                 set(&[2340, 4681, 7021, 9362, 11702, 14042, 16383]),
@@ -568,20 +539,24 @@ mod tests {
         );
         assert_eq!(page.press(&mut track, &gr1(), pad(5, PROBABILITY)), None);
         page.press(&mut track, &gr1(), pad(8, LENGTH));
-        page.press(&mut track, &gr1(), pad(5, VELOCITY));
+        assert_eq!(
+            page.press(&mut track, &gr1(), pad(5, VOLUME)),
+            Some(Cc::Volume)
+        );
         assert_eq!(track.base[Cc::Position as usize], Some(7021));
+        assert_eq!(track.base[Cc::Volume as usize], Some(9362));
         assert_eq!(track.probability, 50);
         assert_eq!(
             track.last_entered,
             vec![
                 Note {
                     pitch: 60,
-                    velocity: 73,
+                    velocity: 100,
                     length: 96
                 },
                 Note {
                     pitch: 64,
-                    velocity: 37,
+                    velocity: 50,
                     length: 96
                 }
             ]
@@ -593,17 +568,17 @@ mod tests {
     fn the_base_pages_bottom_pad_is_the_minimum_except_tune_which_does_nothing() {
         let mut track = Track::new(0);
         let mut page = page(Target::Base);
-        for col in [VELOCITY, POSITION, LENGTH, PROBABILITY] {
+        for col in [VOLUME, POSITION, LENGTH, PROBABILITY] {
             page.press(&mut track, &gr1(), pad(1, col));
         }
         assert_eq!(page.press(&mut track, &gr1(), pad(1, TUNE)), None);
-        assert_eq!(track.base, [None, Some(0), None, None, None]);
+        assert_eq!(track.base, [None, Some(0), None, None, None, Some(0)]);
         assert_eq!(track.probability, 0);
         assert_eq!(
             track.last_entered,
             vec![Note {
                 pitch: 60,
-                velocity: 1,
+                velocity: 100,
                 length: 1
             }]
         );
@@ -631,7 +606,7 @@ mod tests {
         );
         assert_eq!(track.base[Cc::Density as usize], Some(20));
         page.press(&mut track, &gr1(), pad(1, DENSITY));
-        assert_eq!(track.edited().steps[3].locks, [None; 5]);
+        assert_eq!(track.edited().steps[3].locks, [None; 6]);
         assert_eq!(page.shown(&track, Fader::Cc(Cc::Density)), Shown::Base(20));
     }
 
@@ -653,45 +628,22 @@ mod tests {
     fn several_steps_all_take_the_value_and_the_latest_is_shown() {
         let mut track = track_with(&[(0, vec![Note::new(60, 100)]), (5, vec![Note::new(60, 40)])]);
         let mut page = page(steps(&[5, 0]));
-        assert_eq!(page.shown(&track, Fader::Velocity), Shown::Set(100));
         page.press(&mut track, &gr1(), pad(3, TUNE));
-        page.press(&mut track, &gr1(), pad(2, VELOCITY));
+        page.press(&mut track, &gr1(), pad(2, VOLUME));
         for i in [0, 5] {
             let step = &track.edited().steps[i];
             assert_eq!(step.locks[Cc::Tune as usize], Some(tune(-7)));
-            assert_eq!(step.notes[0].velocity, 18);
+            assert_eq!(step.locks[Cc::Volume as usize], Some(2340));
         }
     }
 
     #[test]
-    fn velocity_scales_every_note_so_the_loudest_takes_the_level() {
-        let mut track = track_with(&[(0, vec![Note::new(60, 100), Note::new(64, 50)])]);
-        let mut page = page(steps(&[0]));
-        page.press(&mut track, &gr1(), pad(8, VELOCITY));
-        let v: Vec<u8> = track.edited().steps[0]
-            .notes
-            .iter()
-            .map(|n| n.velocity)
-            .collect();
-        assert_eq!(v, vec![127, 64]);
-        page.press(&mut track, &gr1(), pad(1, VELOCITY));
-        let v: Vec<u8> = track.edited().steps[0]
-            .notes
-            .iter()
-            .map(|n| n.velocity)
-            .collect();
-        assert_eq!(v, vec![1, 1], "bottom pad is the minimum, never below 1");
-    }
-
-    #[test]
-    fn with_a_note_selected_velocity_and_length_edit_only_that_note() {
+    fn with_a_note_selected_length_edits_only_that_note() {
         let mut track = track_with(&[(0, vec![Note::new(60, 100), Note::new(64, 50)])]);
         let mut page = page(Target::Steps {
             steps: vec![0],
             note: Some(64),
         });
-        assert_eq!(page.shown(&track, Fader::Velocity), Shown::Set(50));
-        page.press(&mut track, &gr1(), pad(8, VELOCITY));
         page.press(&mut track, &gr1(), pad(5, LENGTH));
         page.press(&mut track, &gr1(), pad(4, POSITION));
         let step = &track.edited().steps[0];
@@ -700,7 +652,7 @@ mod tests {
             step.notes[1],
             Note {
                 pitch: 64,
-                velocity: 127,
+                velocity: 50,
                 length: 12
             }
         );
@@ -751,7 +703,7 @@ mod tests {
         assert_eq!(track.base[Cc::Tune as usize], Some(tune(0)));
 
         let mut sizes = Vec::new();
-        for col in [VELOCITY, LENGTH, PROBABILITY] {
+        for col in [LENGTH, PROBABILITY] {
             page.press(&mut track, &gr1(), pad(5, col));
             let fader = FADERS[usize::from(col - 1)];
             let value = |p: &ParamPage, t: &Track| match p.shown(t, fader) {
@@ -764,7 +716,7 @@ mod tests {
             page.nudge(&mut track, &gr1(), true, true);
             sizes.push((fine, value(&page, &track) - start - fine));
         }
-        assert_eq!(sizes, vec![(1, 8), (1, 6), (1, 10)]);
+        assert_eq!(sizes, vec![(1, 6), (1, 10)]);
 
         page.press(&mut track, &gr1(), pad(2, PROBABILITY));
         for _ in 0..3 {
@@ -800,13 +752,13 @@ mod tests {
     }
 
     #[test]
-    fn velocity_and_length_on_an_empty_step_do_nothing() {
+    fn length_on_an_empty_step_does_nothing() {
         let mut track = Track::new(0);
         let mut page = page(steps(&[0]));
-        page.press(&mut track, &gr1(), pad(5, VELOCITY));
+        page.press(&mut track, &gr1(), pad(5, LENGTH));
         page.nudge(&mut track, &gr1(), true, false);
         assert_eq!(track.edited().steps[0], Step::default());
-        assert_eq!(column(&page, &track, VELOCITY)[1..], [OFF; 7]);
+        assert_eq!(column(&page, &track, LENGTH)[1..], [OFF; 7]);
     }
 
     #[test]
@@ -826,11 +778,6 @@ mod tests {
             "9500 lights up to 9362"
         );
         assert_eq!(column(&page, &track, DENSITY), vec![OFF; 8], "unset");
-        assert_eq!(
-            column(&page, &track, VELOCITY),
-            vec![OFF, bright, bright, bright, bright, bright, OFF, OFF],
-            "100 lights up to 91; the bottom pad is never a lock"
-        );
         assert_eq!(column(&page, &track, PROBABILITY)[1..], [dim(HUE); 7]);
         assert_eq!(column(&page, &track, TUNE)[0], OFF);
     }
@@ -851,7 +798,7 @@ mod tests {
         assert_eq!(arrow(&page, &track, Button::Up), ARROW);
         assert_eq!(arrow(&page, &track, Button::Down), ARROW);
         assert_eq!(arrow(&page, &track, Button::Left), OFF);
-        assert_ne!(column(&page, &track, VELOCITY)[5], flash);
+        assert_ne!(column(&page, &track, VOLUME)[5], flash);
         page.open(steps(&[0]));
         assert_eq!(arrow(&page, &track, Button::Up), OFF, "reopening forgets");
     }
