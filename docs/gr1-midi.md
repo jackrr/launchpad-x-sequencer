@@ -26,7 +26,7 @@ Five NRPN locks on one step cost about 15–19 ms. With four GR-1 tracks locking
 - Send 7-bit CC where 14-bit precision is not needed.
 - Send lock CCs just *before* the note on the step, so the note is not delayed behind them.
 
-The sequencer does all four. `profiles/gr1.toml` sends tune and position as NRPN and the rest as 7-bit CC. Each track's locks on a step go out as one running-status message, but the USB-MIDI cable decides whether running status reaches DIN.
+The sequencer does all four. `profiles/gr1.toml` sends tune and position as NRPN and the rest as 7-bit CC. Each track's locks on a step are built as one running-status buffer. midir's ALSA backend sends only the first message of a buffer, so `MidirPort` splits it into whole messages first; ALSA and the cable decide whether running status reaches DIN.
 
 ## Channels and parts [L2217–2220, L2699–2731]
 

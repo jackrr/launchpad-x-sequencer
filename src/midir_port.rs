@@ -147,11 +147,62 @@ impl Devices for MidirDevices {
     }
 }
 
+/// Splits `bytes` into whole messages, writing out running status. midir on ALSA sends only
+/// the first message of each buffer. An incomplete trailing message is dropped.
+pub fn split_messages(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut messages = Vec::new();
+    let mut status = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte == 0xF0 {
+            let Some(len) = bytes[i..].iter().position(|&b| b == 0xF7) else {
+                break;
+            };
+            messages.push(bytes[i..=i + len].to_vec());
+            status = None;
+            i += len + 1;
+            continue;
+        }
+        let (s, start) = if byte & 0x80 != 0 {
+            (byte, i + 1)
+        } else if let Some(s) = status {
+            (s, i)
+        } else {
+            i += 1;
+            continue;
+        };
+        let end = start + data_len(s);
+        if end > bytes.len() {
+            break;
+        }
+        let mut message = vec![s];
+        message.extend_from_slice(&bytes[start..end]);
+        messages.push(message);
+        match s {
+            0x80..=0xEF => status = Some(s),
+            0xF0..=0xF7 => status = None,
+            _ => {}
+        }
+        i = end;
+    }
+    messages
+}
+
+fn data_len(status: u8) -> usize {
+    match status {
+        0xC0..=0xDF | 0xF1 | 0xF3 => 1,
+        0x80..=0xEF | 0xF2 => 2,
+        _ => 0,
+    }
+}
+
 impl MidiPort for MidirPort {
     fn send(&mut self, message: &[u8]) -> Result<(), MidiError> {
-        self.output
-            .send(message)
-            .map_err(|_| MidiError::Disconnected)
+        for m in split_messages(message) {
+            self.output.send(&m).map_err(|_| MidiError::Disconnected)?;
+        }
+        Ok(())
     }
 
     fn try_recv(&mut self) -> Result<Option<Vec<u8>>, MidiError> {
@@ -201,6 +252,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn running_status_is_written_out_message_by_message() {
+        assert_eq!(
+            split_messages(&[0xB0, 0x63, 0x00, 0x62, 0x02, 0x06, 0x7E, 0x26, 0x35]),
+            vec![
+                vec![0xB0, 0x63, 0x00],
+                vec![0xB0, 0x62, 0x02],
+                vec![0xB0, 0x06, 0x7E],
+                vec![0xB0, 0x26, 0x35],
+            ]
+        );
+        assert_eq!(
+            split_messages(&[0xC1, 5, 6, 0x91, 60, 100, 0xF8, 64, 0]),
+            vec![
+                vec![0xC1, 5],
+                vec![0xC1, 6],
+                vec![0x91, 60, 100],
+                vec![0xF8],
+                vec![0x91, 64, 0],
+            ],
+            "program change has one data byte; realtime keeps running status"
+        );
+    }
+
+    #[test]
+    fn sysex_and_single_messages_pass_whole() {
+        let sysex = [0xF0, 0x00, 0x20, 0x29, 0x02, 0x0C, 0x0E, 0x01, 0xF7];
+        assert_eq!(split_messages(&sysex), vec![sysex.to_vec()]);
+        assert_eq!(split_messages(&[0x90, 11, 5]), vec![vec![0x90, 11, 5]]);
+        assert_eq!(split_messages(&[0xFC]), vec![vec![0xFC]]);
+        assert_eq!(
+            split_messages(&[0xF0, 1, 0xF7, 2, 3]),
+            vec![vec![0xF0, 1, 0xF7]],
+            "sysex ends running status"
+        );
+    }
+
+    #[test]
+    fn incomplete_messages_are_dropped() {
+        assert_eq!(split_messages(&[0xB0, 1, 2, 3]), vec![vec![0xB0, 1, 2]]);
+        assert!(split_messages(&[0xF0, 1, 2]).is_empty());
+        assert!(split_messages(&[1, 2]).is_empty());
+    }
+
     fn recv_within(port: &mut MidirPort, timeout: Duration) -> Option<Vec<u8>> {
         let start = Instant::now();
         while start.elapsed() < timeout {
@@ -243,6 +338,13 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(1)),
             Ok(vec![0x90, 11, 5])
         );
+        port.send(&[0xB0, 0x63, 0x00, 0x62, 0x02]).unwrap();
+        for expected in [[0xB0, 0x63, 0x00], [0xB0, 0x62, 0x02]] {
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(1)),
+                Ok(expected.to_vec())
+            );
+        }
 
         device_out.send(&[0x90, 11, 100]).unwrap();
         device_out.send(&sysex).unwrap();
