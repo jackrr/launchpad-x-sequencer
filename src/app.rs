@@ -2,8 +2,11 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::clock::{PPQN, TICKS_PER_CLOCK, Tick, tick_duration};
-use crate::edit_view::{Area, EditView, HUES, INACTIVE_STEP, TAP, by_velocity, dim, held_step};
+use crate::edit_view::{
+    Area, EditView, HUES, INACTIVE_STEP, TAP, by_velocity, dim, held_step, pads,
+};
 use crate::global::Global;
+use crate::guide::{Guide, root_name, scale_name, step_length_name};
 use crate::launchpad::{Button, Control, Input, Led, LedColour, Output, Pad};
 use crate::midi_port::{MidiError, MidiPort};
 use crate::model::{Cc, Pattern, Project, TRACKS, Track};
@@ -28,6 +31,11 @@ pub trait App {
 
     /// The project, if it changed since the last call.
     fn take_change(&mut self) -> Option<Project> {
+        None
+    }
+
+    /// What the Launchpad shows and what each control would do.
+    fn guide(&self) -> Option<Guide> {
         None
     }
 }
@@ -360,6 +368,153 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
             dim(hue)
         } else {
             OFF
+        }
+    }
+
+    /// What the Launchpad shows and what each control would do now.
+    pub fn guide(&self) -> Guide {
+        let mut g = Guide {
+            leds: self.shown.clone(),
+            ..Guide::default()
+        };
+        let track = self.track();
+        match self.screen {
+            Screen::Edit => {
+                g.mode = "Edit".to_string();
+                self.view.guide(track, &mut g);
+            }
+            Screen::Pattern => self.pattern_guide(&mut g),
+            Screen::Settings => self
+                .settings
+                .guide(track, self.outputs.len(), self.shift, &mut g),
+            Screen::Params => {
+                let profile = &self.profiles[track.port];
+                self.params.guide(track, profile, self.shift, &mut g);
+            }
+            Screen::Global => Global::guide(&self.project, self.shift, &mut g),
+        }
+        if self.shift {
+            g.mode += " + Shift";
+        }
+        self.button_guide(&mut g);
+        let mut status = self.status();
+        status.push(String::new());
+        status.append(&mut g.status);
+        g.status = status;
+        g
+    }
+
+    /// Transport, tempo and the selected track's settings.
+    fn status(&self) -> Vec<String> {
+        let transport = match (self.transport, self.position) {
+            (Transport::Stopped, _) => "Stopped".to_string(),
+            (Transport::Playing { .. }, Some(p)) => {
+                format!("Playing  bar {}.{}", p / BAR + 1, p % BAR / PPQN + 1)
+            }
+            (Transport::Starting | Transport::Playing { .. }, _) => "Starting".to_string(),
+        };
+        let t = self.track();
+        let mut pattern = format!("Track {}  pattern {}", self.selected + 1, t.pattern + 1);
+        if let Some(q) = t.queued {
+            pattern += &format!(" (queued {})", q + 1);
+        }
+        if t.muted {
+            pattern += "  muted";
+        }
+        vec![
+            transport,
+            format!(
+                "Tempo {} BPM  swing {}%",
+                self.project.bpm, self.project.swing
+            ),
+            pattern,
+            format!(
+                "{} steps of {}  ch {}  out {}",
+                t.length,
+                step_length_name(t.step_length),
+                t.channel + 1,
+                t.port + 1
+            ),
+            format!("{} {}", root_name(t.root), scale_name(t.scale)),
+        ]
+    }
+
+    /// Session, Note, Custom, Shift and the track buttons.
+    fn button_guide(&self, g: &mut Guide) {
+        let button = |b| Control::Button(b);
+        let session = match (self.shift, self.screen, self.transport) {
+            (true, Screen::Global, _) => "Edit",
+            (true, ..) => "Global",
+            (false, _, Transport::Stopped) => "Play",
+            (false, _, Transport::Starting) => "Cancel",
+            (false, _, Transport::Playing { .. }) => "Stop",
+        };
+        g.label(button(Button::Session), session, "");
+        let note = if self.screen == Screen::Pattern {
+            "Edit"
+        } else {
+            "Pattern"
+        };
+        g.label(button(Button::Note), note, "");
+        let (custom, target) = match (self.shift, self.screen) {
+            (true, Screen::Settings) => ("Edit", ""),
+            (true, _) => ("Setting", ""),
+            (false, Screen::Params) => ("Edit", ""),
+            (false, Screen::Edit) if self.view.held_step().is_some() => ("Params", "steps"),
+            (false, _) => ("Params", "base"),
+        };
+        g.label(button(Button::Custom), custom, target);
+        g.label(button(SHIFT), "Shift", if self.shift { "held" } else { "" });
+        for track in 0..TRACKS {
+            let t = &self.project.tracks[track];
+            let value = match self.held_track {
+                Some(s) if s.item == track => "source",
+                Some(_) => "paste",
+                None if self.shift && t.muted => "unmute",
+                None if self.shift => "mute",
+                None => match (track == self.selected, t.muted) {
+                    (true, true) => "sel M",
+                    (true, false) => "sel",
+                    (false, true) => "muted",
+                    (false, false) => "",
+                },
+            };
+            g.label(
+                button(track_button(track)),
+                format!("T{}", track + 1),
+                value,
+            );
+        }
+    }
+
+    fn pattern_guide(&self, g: &mut Guide) {
+        g.mode = "Patterns".to_string();
+        for pad in pads() {
+            let (track, pattern) = pattern_at(pad);
+            let t = &self.project.tracks[track];
+            let value = match self.held_pattern {
+                Some((_, s)) if s.item == (track, pattern) => "source",
+                Some(_) => "paste",
+                None if t.pattern == pattern => "play",
+                None if t.queued == Some(pattern) => "queued",
+                None if t.has_notes(pattern) => "notes",
+                None => "",
+            };
+            g.label(
+                Control::Pad(pad),
+                format!("T{}P{}", track + 1, pattern + 1),
+                value,
+            );
+        }
+        for (i, t) in self.project.tracks.iter().enumerate() {
+            let mut line = format!("T{}: pattern {}", i + 1, t.pattern + 1);
+            if let Some(q) = t.queued {
+                line += &format!(" (queued {})", q + 1);
+            }
+            g.status(line);
+        }
+        if self.shift {
+            g.status("Shift: tap a pattern clears it, hold one and tap others to copy");
         }
     }
 
@@ -802,6 +957,10 @@ impl<L: MidiPort, I: MidiPort> App for Sequencer<L, I> {
         }
         self.reported = self.project.clone();
         Some(self.project.clone())
+    }
+
+    fn guide(&self) -> Option<Guide> {
+        Some(Sequencer::guide(self))
     }
 }
 
@@ -2629,5 +2788,299 @@ mod tests {
             ],
             "no note-off for C3 after the replug"
         );
+    }
+}
+
+#[cfg(test)]
+mod guide_tests {
+    use super::*;
+    use crate::model::MAX_VALUE;
+    use crate::testing::Harness;
+
+    fn pad(row: u8, col: u8) -> Pad {
+        Pad::new(row, col).unwrap()
+    }
+
+    fn label(g: &Guide, control: Control) -> (&str, &str) {
+        g.get(control)
+            .map_or(("", ""), |l| (l.name.as_str(), l.value.as_str()))
+    }
+
+    fn at(g: &Guide, row: u8, col: u8) -> (&str, &str) {
+        label(g, Control::Pad(pad(row, col)))
+    }
+
+    fn button(g: &Guide, b: Button) -> (&str, &str) {
+        label(g, Control::Button(b))
+    }
+
+    fn has(g: &Guide, line: &str) -> bool {
+        g.status.iter().any(|s| s.contains(line))
+    }
+
+    fn shift_down(h: &mut Harness) {
+        h.sim.press_button(SHIFT).unwrap();
+        h.sync();
+    }
+
+    fn shift_up(h: &mut Harness) {
+        h.sim.release_button(SHIFT).unwrap();
+        h.sync();
+    }
+
+    fn shift_tap(h: &mut Harness, b: Button) {
+        shift_down(h);
+        h.tap_button(b);
+        shift_up(h);
+    }
+
+    #[test]
+    fn edit_view_labels_steps_keys_and_arrows_and_states_the_track() {
+        let h = Harness::new();
+        let g = h.app.guide();
+        assert_eq!(g.mode, "Edit");
+        assert_eq!(at(&g, 8, 1), ("1", "C3"));
+        assert_eq!(at(&g, 8, 8), ("8", ""));
+        assert_eq!(at(&g, 7, 1), ("", ""), "past the track length");
+        assert_eq!(at(&g, 1, 1), ("C3", "root"));
+        assert_eq!(at(&g, 1, 2), ("D3", ""));
+        assert_eq!(button(&g, Button::Up), ("Oct +1", "C4"));
+        assert_eq!(button(&g, Button::Down), ("Oct -1", "C2"));
+        assert_eq!(button(&g, Button::Left), ("", ""));
+        assert_eq!(button(&g, Button::Session), ("Play", ""));
+        assert_eq!(button(&g, Button::Note), ("Pattern", ""));
+        assert_eq!(button(&g, Button::Custom), ("Params", "base"));
+        assert_eq!(button(&g, SHIFT), ("Shift", ""));
+        assert_eq!(button(&g, track_button(0)), ("T1", "sel"));
+        assert_eq!(button(&g, track_button(1)), ("T2", ""));
+        for line in [
+            "Stopped",
+            "Tempo 120 BPM  swing 50%",
+            "Track 1  pattern 1",
+            "8 steps of 1/16  ch 1  out 1",
+            "C major",
+            "Page 1/1: steps 1-8",
+            "Octave +0: keys from C3",
+            "Last entered: C3 v100 len 1",
+        ] {
+            assert!(has(&g, line), "{line}: {:?}", g.status);
+        }
+    }
+
+    #[test]
+    fn guide_leds_are_what_the_launchpad_shows() {
+        let h = Harness::new();
+        let g = h.app.guide();
+        for control in Control::all().filter(|c| *c != Control::Logo) {
+            assert_eq!(
+                g.leds.get(&control).copied().unwrap_or(OFF),
+                h.sim.led(control),
+                "{control:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn page_arrows_name_the_page_and_its_steps() {
+        let mut project = Project::demo();
+        project.tracks[0].length = 40;
+        let mut h = Harness::with(project);
+        let g = h.app.guide();
+        assert_eq!(button(&g, Button::Right), ("Pg 2", "33-40"));
+        assert!(has(&g, "Page 1/2: steps 1-32"));
+        h.tap_button(Button::Right);
+        let g = h.app.guide();
+        assert_eq!(button(&g, Button::Left), ("Pg 1", "1-32"));
+        assert_eq!(button(&g, Button::Right), ("", ""));
+        assert_eq!(at(&g, 8, 1), ("33", ""));
+        assert!(has(&g, "Page 2/2: steps 33-40"));
+    }
+
+    #[test]
+    fn holding_a_step_states_its_notes_and_marks_their_keys() {
+        let mut h = Harness::new();
+        h.press(pad(8, 2));
+        let g = h.app.guide();
+        assert!(has(&g, "Held steps 2"));
+        assert!(has(&g, "notes: E3 v100 len 1"));
+        assert_eq!(at(&g, 1, 3), ("E3", "v100"));
+        assert_eq!(button(&g, Button::Custom), ("Params", "steps"));
+    }
+
+    #[test]
+    fn shift_shows_what_buttons_do_with_it() {
+        let mut h = Harness::new();
+        shift_down(&mut h);
+        let g = h.app.guide();
+        assert_eq!(g.mode, "Edit + Shift");
+        assert_eq!(button(&g, SHIFT), ("Shift", "held"));
+        assert_eq!(button(&g, Button::Session), ("Global", ""));
+        assert_eq!(button(&g, Button::Custom), ("Setting", ""));
+        assert_eq!(button(&g, track_button(1)), ("T2", "mute"));
+        h.tap_button(track_button(1));
+        shift_up(&mut h);
+        let g = h.app.guide();
+        assert_eq!(button(&g, track_button(1)), ("T2", "muted"));
+        shift_down(&mut h);
+        assert_eq!(button(&h.app.guide(), track_button(1)), ("T2", "unmute"));
+    }
+
+    #[test]
+    fn transport_shows_the_bar_and_beat() {
+        let mut h = Harness::new();
+        h.session();
+        let g = h.app.guide();
+        assert!(has(&g, "Starting"));
+        assert_eq!(button(&g, Button::Session), ("Cancel", ""));
+        h.advance(1 + PPQN * 5);
+        let g = h.app.guide();
+        assert!(has(&g, "Playing  bar 2.2"), "{:?}", g.status);
+        assert_eq!(button(&g, Button::Session), ("Stop", ""));
+    }
+
+    #[test]
+    fn pattern_view_labels_each_track_and_pattern_and_what_it_holds() {
+        let mut h = Harness::new();
+        h.session();
+        h.advance(1);
+        h.tap_button(Button::Note);
+        h.press(pad(8, 3));
+        h.release(pad(8, 3));
+        let g = h.app.guide();
+        assert_eq!(g.mode, "Patterns");
+        assert_eq!(button(&g, Button::Note), ("Edit", ""));
+        assert_eq!(at(&g, 8, 1), ("T1P1", "play"));
+        assert_eq!(at(&g, 8, 3), ("T1P3", "queued"));
+        assert_eq!(at(&g, 7, 2), ("T2P2", ""));
+        assert!(has(&g, "T1: pattern 1 (queued 3)"));
+        assert!(has(&g, "Track 1  pattern 1 (queued 3)"));
+        shift_down(&mut h);
+        h.press(pad(7, 1));
+        let g = h.app.guide();
+        assert_eq!(at(&g, 7, 1), ("T2P1", "source"));
+        assert_eq!(at(&g, 6, 1), ("T3P1", "paste"));
+    }
+
+    #[test]
+    fn settings_pages_label_every_choice_and_mark_the_current_one() {
+        let mut h = Harness::with_outputs(Project::demo(), 2);
+        shift_tap(&mut h, Button::Custom);
+        let g = h.app.guide();
+        assert_eq!(g.mode, "Settings: Length");
+        assert_eq!(at(&g, 8, 8), ("8", "◆"));
+        assert_eq!(at(&g, 7, 1), ("9", ""));
+        assert_eq!(button(&g, Button::Left), ("", ""));
+        assert_eq!(button(&g, Button::Right), ("StepLen", ""));
+        assert!(has(&g, "Pages: [Length] StepLen Dest Scale Clear"));
+
+        h.tap_button(Button::Right);
+        let g = h.app.guide();
+        assert_eq!(at(&g, 8, 4), ("1/16", "◆"));
+        assert_eq!(at(&g, 8, 1), ("1/32T", ""));
+        assert_eq!(at(&g, 7, 1), ("", ""));
+
+        h.tap_button(Button::Right);
+        let g = h.app.guide();
+        assert_eq!(at(&g, 8, 1), ("Ch 1", "◆"));
+        assert_eq!(at(&g, 7, 8), ("Ch 16", ""));
+        assert_eq!(at(&g, 1, 1), ("Out 1", "◆"));
+        assert_eq!(at(&g, 1, 2), ("Out 2", ""));
+        assert_eq!(at(&g, 1, 3), ("", ""));
+
+        h.tap_button(Button::Right);
+        let g = h.app.guide();
+        assert_eq!(at(&g, 8, 1), ("Major", "◆"));
+        assert_eq!(at(&g, 7, 6), ("Chrom", ""));
+        assert_eq!(at(&g, 1, 1), ("C", "◆"));
+        assert_eq!(at(&g, 2, 2), ("C#", ""));
+
+        h.tap_button(Button::Right);
+        let g = h.app.guide();
+        assert_eq!(g.mode, "Settings: Clear");
+        assert_eq!(at(&g, 5, 5), ("Clear", "+Shift"));
+        shift_down(&mut h);
+        assert_eq!(at(&h.app.guide(), 5, 5), ("Clear", "track"));
+    }
+
+    #[test]
+    fn param_page_labels_the_level_each_pad_sets_and_states_every_fader() {
+        let mut h = Harness::new();
+        h.tap_button(Button::Custom);
+        let g = h.app.guide();
+        assert_eq!(g.mode, "Params: track base");
+        assert_eq!(at(&g, 2, 1), ("Vel", "18"));
+        assert_eq!(at(&g, 8, 1), ("Vel", "127"));
+        assert_eq!(at(&g, 1, 1), ("Vel", "1"));
+        assert_eq!(at(&g, 8, 2), ("Tune", "+12"));
+        assert_eq!(at(&g, 4, 2), ("Tune", "-5"));
+        assert_eq!(at(&g, 1, 2), ("", ""), "no clear for base tune");
+        assert_eq!(at(&g, 5, 3), ("Pos", "57%"));
+        assert_eq!(at(&g, 8, 7), ("Len", "16"));
+        assert_eq!(at(&g, 2, 7), ("Len", "1/3"));
+        assert_eq!(at(&g, 5, 8), ("Prob", "50%"));
+        assert_eq!(button(&g, Button::Up), ("", ""));
+        assert!(has(&g, "Velocity    100"), "{:?}", g.status);
+        assert!(has(&g, "Position    unset"));
+        assert!(has(&g, "Length      1 steps"));
+        assert!(has(&g, "Probability 100%"));
+
+        h.press(pad(5, 3));
+        h.release(pad(5, 3));
+        let g = h.app.guide();
+        assert!(has(&g, "▲▼ Position    57%"), "{:?}", g.status);
+        assert_eq!(button(&g, Button::Up), ("Pos", "+0.8%"));
+        assert_eq!(button(&g, Button::Down), ("Pos", "-0.8%"));
+        shift_down(&mut h);
+        assert_eq!(button(&h.app.guide(), Button::Up), ("Pos", "+6.3%"));
+    }
+
+    #[test]
+    fn param_page_on_held_steps_names_them_and_shows_locks_and_base_values() {
+        let mut project = Project::demo();
+        project.tracks[0].base[Cc::Grain as usize] = Some(MAX_VALUE);
+        project.tracks[0].patterns[0].steps[1].locks[Cc::Position as usize] = Some(0);
+        let mut h = Harness::with(project);
+        h.press(pad(8, 2));
+        h.press(pad(1, 3));
+        h.tap_button(Button::Custom);
+        let g = h.app.guide();
+        assert_eq!(g.mode, "Params: step 2 note E3");
+        assert_eq!(at(&g, 1, 3), ("Pos", "clear"));
+        assert_eq!(at(&g, 1, 1), ("Vel", "1"));
+        assert!(has(&g, "Position    0% (locked)"), "{:?}", g.status);
+        assert!(has(&g, "Grain       100% (base)"));
+        assert!(has(&g, "Probability 100% (base)"));
+    }
+
+    #[test]
+    fn global_page_labels_tap_swing_and_tempo_arrows() {
+        let mut h = Harness::new();
+        shift_tap(&mut h, Button::Session);
+        let g = h.app.guide();
+        assert_eq!(g.mode, "Global");
+        assert_eq!(at(&g, 1, 1), ("Tap", "tempo"));
+        assert_eq!(at(&g, 2, 1), ("Sw 50%", "◆"));
+        assert_eq!(at(&g, 2, 8), ("Sw 75%", ""));
+        assert_eq!(button(&g, Button::Up), ("+1 BPM", "121"));
+        assert_eq!(button(&g, Button::Down), ("-1 BPM", "119"));
+        assert!(has(&g, "Rows 4-8 show the tempo: 120"));
+        shift_down(&mut h);
+        let g = h.app.guide();
+        assert_eq!(g.mode, "Global + Shift");
+        assert_eq!(button(&g, Button::Up), ("+10 BPM", "130"));
+        assert_eq!(button(&g, Button::Session), ("Edit", ""));
+    }
+
+    #[test]
+    fn unmapped_faders_are_unlabelled_and_stated() {
+        let mut h = Harness::new();
+        let profile = Profile::parse("name = \"x\"\ndensity = { cc = 74 }").unwrap();
+        h.app.set_profile(0, profile).unwrap();
+        h.tap_button(Button::Custom);
+        let g = h.app.guide();
+        assert_eq!(at(&g, 8, 2), ("", ""));
+        assert_eq!(at(&g, 8, 4), ("Dens", "100%"));
+        assert!(has(&g, "Tune        not mapped"), "{:?}", g.status);
+        assert!(has(&g, "Density     unset"));
     }
 }

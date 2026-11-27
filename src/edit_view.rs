@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use crate::guide::{Guide, chord, describe_notes, note_name, step_list};
 use crate::launchpad::{Button, Control, Led, LedColour, Pad};
 use crate::model::{MAX_STEPS, Note, Step, Track, UNITS_PER_STEP};
 use crate::palette;
@@ -342,6 +343,90 @@ impl EditView {
         leds
     }
 
+    /// Labels every pad and the four arrows, and states the page, octave and held steps.
+    pub fn guide(&self, track: &Track, g: &mut Guide) {
+        let held = self.held_step().map(|s| &track.edited().steps[s]);
+        for pad in pads() {
+            let control = Control::Pad(pad);
+            match self.area(pad) {
+                Area::Step(step) if step < track.length => {
+                    let s = &track.edited().steps[step];
+                    g.label(control, (step + 1).to_string(), chord(&s.notes, s.active));
+                }
+                Area::Step(_) => {}
+                Area::Key => {
+                    let Some(pitch) = self.pitch(track, pad) else {
+                        continue;
+                    };
+                    let velocity = held
+                        .and_then(|s| s.notes.iter().find(|n| n.pitch == pitch))
+                        .map(|n| format!("v{}", n.velocity));
+                    let value = match velocity {
+                        Some(v) => v,
+                        None if is_root(track, pad) => "root".to_string(),
+                        None => String::new(),
+                    };
+                    g.label(control, note_name(pitch), value);
+                }
+            }
+        }
+        let pages = pages(track);
+        let range = |page: usize| {
+            let first = page * STEPS_PER_PAGE + 1;
+            let last = ((page + 1) * STEPS_PER_PAGE).min(track.length);
+            format!("{first}-{last}")
+        };
+        let mut page_arrow = |button, page: usize| {
+            g.label(
+                Control::Button(button),
+                format!("Pg {}", page + 1),
+                range(page),
+            );
+        };
+        if self.page > 0 {
+            page_arrow(Button::Left, self.page - 1);
+        }
+        if self.page + 1 < pages {
+            page_arrow(Button::Right, self.page + 1);
+        }
+        for (button, by) in [(Button::Up, 1), (Button::Down, -1)] {
+            if self.can_shift(track, by) {
+                let octave = self.octave + by;
+                let lowest = keys().find_map(|pad| key_pitch(track, octave, pad));
+                g.label(
+                    Control::Button(button),
+                    format!("Oct {octave:+}"),
+                    lowest.map(note_name).unwrap_or_default(),
+                );
+            }
+        }
+
+        g.status(format!(
+            "Page {}/{pages}: steps {}",
+            self.page + 1,
+            range(self.page)
+        ));
+        let lowest = keys().find_map(|pad| self.pitch(track, pad));
+        g.status(format!(
+            "Octave {:+}: keys from {}",
+            self.octave,
+            lowest.map(note_name).unwrap_or_default()
+        ));
+        if let Some(step) = held {
+            let held: Vec<usize> = self.held_steps.iter().map(|h| h.step).collect();
+            g.status(format!("Held steps {}", step_list(&held)));
+            let mut line = format!("  notes: {}", describe_notes(&step.notes));
+            if !step.active {
+                line += " (off)";
+            }
+            g.status(line);
+        }
+        g.status(format!(
+            "Last entered: {}",
+            describe_notes(&track.last_entered)
+        ));
+    }
+
     fn step_colour(
         &self,
         track: &Track,
@@ -435,6 +520,11 @@ fn set_note(notes: &mut Vec<Note>, pitch: u8, velocity: u8) {
 /// Pages needed for the track's length.
 fn pages(track: &Track) -> usize {
     track.length.min(MAX_STEPS).div_ceil(STEPS_PER_PAGE)
+}
+
+/// All 64 pads.
+pub fn pads() -> impl Iterator<Item = Pad> {
+    (1..=8).flat_map(|row| (1..=8).map(move |col| Pad::new(row, col).unwrap()))
 }
 
 fn keys() -> impl Iterator<Item = Pad> {

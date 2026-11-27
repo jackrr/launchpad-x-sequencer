@@ -150,6 +150,7 @@ fn run(setup: Setup) -> ExitCode {
             for e in port_events.iter().flat_map(|r| r.try_iter()) {
                 tui.port_event(e);
             }
+            tui.set_guide(runner.guide());
             tui.step();
             terminal.draw(|f| tui.render(f, start.elapsed()))?;
             if !event::poll(FRAME)? {
@@ -161,6 +162,9 @@ fn run(setup: Setup) -> ExitCode {
                         && key.modifiers.contains(KeyModifiers::CONTROL);
                     if key.code == KeyCode::Char('q') || ctrl_c {
                         return Ok(());
+                    }
+                    if key.code == KeyCode::Char('l') {
+                        tui.toggle_log();
                     }
                 }
                 Event::Mouse(mouse) => tui.mouse(mouse),

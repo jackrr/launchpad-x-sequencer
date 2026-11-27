@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use crate::clock::{PPQN, Tick};
 use crate::edit_view::{ARROW, OFF, by_velocity, dim};
+use crate::guide::Guide;
 use crate::launchpad::{Button, Control, Led, LedColour, Pad};
 use crate::model::{MAX_BPM, MIN_BPM, Project};
 
@@ -80,6 +81,42 @@ impl Global {
             project.bpm.saturating_sub(by)
         }
         .clamp(MIN_BPM, MAX_BPM);
+    }
+
+    /// Labels the tap pad, the swing fader and the tempo arrows.
+    pub fn guide(project: &Project, shift: bool, g: &mut Guide) {
+        g.mode = "Global".to_string();
+        g.label(
+            Control::Pad(Pad::new(TAP_PAD.0, TAP_PAD.1).unwrap()),
+            "Tap",
+            "tempo",
+        );
+        for (col, swing) in (1..=8).zip(SWING_FADER) {
+            let current = if swing == project.swing { "◆" } else { "" };
+            g.label(
+                Control::Pad(Pad::new(SWING_ROW, col).unwrap()),
+                format!("Sw {swing}%"),
+                current,
+            );
+        }
+        let by = if shift { 10 } else { 1 };
+        if project.bpm < MAX_BPM {
+            let to = project.bpm.saturating_add(by).min(MAX_BPM);
+            g.label(
+                Control::Button(Button::Up),
+                format!("+{by} BPM"),
+                to.to_string(),
+            );
+        }
+        if project.bpm > MIN_BPM {
+            let to = project.bpm.saturating_sub(by).max(MIN_BPM);
+            g.label(
+                Control::Button(Button::Down),
+                format!("-{by} BPM"),
+                to.to_string(),
+            );
+        }
+        g.status(format!("Rows 4-8 show the tempo: {}", project.bpm));
     }
 
     /// Every pad and the four arrows. `beat` is ticks since the last beat.

@@ -9,6 +9,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Block, Paragraph, Wrap};
 
+use crate::guide::{Guide, note_name};
 use crate::launchpad::{Button, Control, LedColour};
 use crate::midi_port::{MemoryPort, MidiError, MidiPort};
 use crate::palette;
@@ -19,11 +20,15 @@ pub const CELL_WIDTH: u16 = 5;
 pub const CELL_HEIGHT: u16 = 3;
 const GRID_WIDTH: u16 = 9 * CELL_WIDTH + 1;
 const GRID_HEIGHT: u16 = 9 * CELL_HEIGHT + 1;
+/// Guide cells fit a 7-character label over its value.
+pub const GUIDE_CELL_WIDTH: u16 = 8;
+const GUIDE_GRID_WIDTH: u16 = 9 * GUIDE_CELL_WIDTH + 1;
 const LOG_CAPACITY: usize = 1000;
 const VELOCITY: u8 = 100;
 /// Flashing and pulsing run at a fixed 120 BPM until the simulator follows MIDI clock.
 const BEAT: Duration = Duration::from_millis(500);
 const UNLIT: Color = Color::Rgb(40, 40, 40);
+const OFF: LedColour = LedColour::Static(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Launchpad {
@@ -147,14 +152,6 @@ fn describe_ccs(ch: u8, mut data: &[u8]) -> String {
     format!("CC ch{ch} {}", parts.join(", "))
 }
 
-/// C3 = 60.
-pub fn note_name(note: u8) -> String {
-    const NAMES: [&str; 12] = [
-        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-    ];
-    format!("{}{}", NAMES[note as usize % 12], note as i32 / 12 - 2)
-}
-
 /// The colour an LED shows `elapsed` after start.
 pub fn led_rgb(colour: LedColour, elapsed: Duration) -> (u8, u8, u8) {
     let beats = elapsed.as_secs_f64() / BEAT.as_secs_f64();
@@ -203,17 +200,44 @@ pub fn control_at(origin: (u16, u16), x: u16, y: u16) -> Option<Control> {
 }
 
 fn cell_rect(origin: (u16, u16), control: Control) -> Rect {
+    sized_cell_rect(origin, control, CELL_WIDTH)
+}
+
+fn sized_cell_rect(origin: (u16, u16), control: Control, width: u16) -> Rect {
     let index = control.index() as u16;
     let (row, col) = (index / 10, index % 10);
     Rect::new(
-        origin.0 + 1 + (col - 1) * CELL_WIDTH,
+        origin.0 + 1 + (col - 1) * width,
         origin.1 + 1 + (9 - row) * CELL_HEIGHT,
-        CELL_WIDTH - 1,
+        width - 1,
         CELL_HEIGHT - 1,
     )
 }
 
-/// The simulator (none with a real Launchpad) and the instrument log, without a terminal. The app runs elsewhere.
+/// A cell lit as `colour`, with text that reads against it.
+fn lit_cell(colour: LedColour, elapsed: Duration, text: Vec<Line>) -> Paragraph {
+    let (r, g, b) = led_rgb(colour, elapsed);
+    let bg = if (r, g, b) == (0, 0, 0) {
+        UNLIT
+    } else {
+        Color::Rgb(r, g, b)
+    };
+    let fg = if (r as u16 + g as u16 + b as u16) > 380 {
+        Color::Black
+    } else {
+        Color::White
+    };
+    Paragraph::new(text)
+        .style(Style::new().bg(bg).fg(fg))
+        .centered()
+}
+
+fn fit(text: &str) -> String {
+    text.chars().take(GUIDE_CELL_WIDTH as usize - 1).collect()
+}
+
+/// The simulator and the instrument log, or with a real Launchpad the guide or the log, without
+/// a terminal. The app runs elsewhere.
 pub struct Tui {
     sim: Option<Simulator<MemoryPort>>,
     outputs: Vec<MemoryPort>,
@@ -223,6 +247,9 @@ pub struct Tui {
     latched: HashSet<Control>,
     clicked: Option<Control>,
     grid_origin: (u16, u16),
+    guide: Option<Guide>,
+    /// With a real Launchpad, the log shows in place of the guide.
+    show_log: bool,
 }
 
 impl Tui {
@@ -236,7 +263,18 @@ impl Tui {
             latched: HashSet::new(),
             clicked: None,
             grid_origin: (0, 0),
+            guide: None,
+            show_log: false,
         }
+    }
+
+    pub fn set_guide(&mut self, guide: Option<Guide>) {
+        self.guide = guide;
+    }
+
+    /// Switches between the guide and the log with a real Launchpad.
+    pub fn toggle_log(&mut self) {
+        self.show_log = !self.show_log;
     }
 
     /// Logs the event and shows the port's state.
@@ -371,10 +409,15 @@ impl Tui {
 
     pub fn render(&mut self, frame: &mut Frame, elapsed: Duration) {
         let Some(sim) = self.sim.as_ref() else {
-            let [log, help] =
+            let [main, help] =
                 Layout::vertical([Constraint::Fill(1), Constraint::Length(2)]).areas(frame.area());
-            self.render_log(frame, log);
-            self.render_help(frame, help, "real Launchpad  q: quit");
+            if self.show_log {
+                self.render_log(frame, main);
+                self.render_help(frame, help, "real Launchpad  l: guide  q: quit");
+            } else {
+                self.render_guide(frame, main, elapsed);
+                self.render_help(frame, help, "real Launchpad  l: log  q: quit");
+            }
             return;
         };
         let [grid, log] = Layout::horizontal([Constraint::Length(GRID_WIDTH), Constraint::Fill(1)])
@@ -394,17 +437,6 @@ impl Tui {
 
         for control in Control::all() {
             let rect = cell_rect(self.grid_origin, control).intersection(frame.area());
-            let (r, g, b) = led_rgb(sim.led(control), elapsed);
-            let bg = if (r, g, b) == (0, 0, 0) {
-                UNLIT
-            } else {
-                Color::Rgb(r, g, b)
-            };
-            let fg = if (r as u16 + g as u16 + b as u16) > 380 {
-                Color::Black
-            } else {
-                Color::White
-            };
             let mut text = vec![Line::from(label(control))];
             if sim.is_held(control) {
                 text.push(Line::from(if self.latched.contains(&control) {
@@ -413,12 +445,7 @@ impl Tui {
                     "●"
                 }));
             }
-            frame.render_widget(
-                Paragraph::new(text)
-                    .style(Style::new().bg(bg).fg(fg))
-                    .centered(),
-                rect,
-            );
+            frame.render_widget(lit_cell(sim.led(control), elapsed, text), rect);
         }
 
         self.render_help(
@@ -427,6 +454,40 @@ impl Tui {
             "left click: press  right click: latch  q: quit",
         );
         self.render_log(frame, log);
+    }
+
+    /// The Launchpad as the app last lit it, each control labelled, beside the mode and state.
+    fn render_guide(&self, frame: &mut Frame, area: Rect, elapsed: Duration) {
+        let Some(guide) = &self.guide else {
+            frame.render_widget(Paragraph::new("Waiting for the app"), area);
+            return;
+        };
+        let [grid, side] =
+            Layout::horizontal([Constraint::Length(GUIDE_GRID_WIDTH), Constraint::Fill(1)])
+                .areas(area);
+        let [grid, _] =
+            Layout::vertical([Constraint::Length(GRID_HEIGHT), Constraint::Fill(1)]).areas(grid);
+        frame.render_widget(Block::bordered().title(" Launchpad X "), grid);
+        let origin = (grid.x, grid.y);
+        for control in Control::all() {
+            let rect = sized_cell_rect(origin, control, GUIDE_CELL_WIDTH).intersection(area);
+            let text = match guide.get(control) {
+                Some(l) => vec![Line::from(fit(&l.name)), Line::from(fit(&l.value))],
+                None if matches!(control, Control::Pad(_)) => Vec::new(),
+                None => vec![Line::from(label(control))],
+            };
+            let colour = guide.leds.get(&control).copied().unwrap_or(OFF);
+            frame.render_widget(lit_cell(colour, elapsed, text), rect);
+        }
+        let status: Vec<Line> = guide
+            .status
+            .iter()
+            .map(|s| Line::from(s.as_str()))
+            .collect();
+        frame.render_widget(
+            Paragraph::new(status).block(Block::bordered().title(format!(" {} ", guide.mode))),
+            side,
+        );
     }
 
     fn render_help(&self, frame: &mut Frame, area: Rect, help: &str) {
@@ -842,8 +903,68 @@ mod tests {
         );
     }
 
+    fn draw_sized(tui: &mut Tui, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| tui.render(f, Duration::ZERO)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
     #[test]
-    fn real_launchpad_shows_only_the_log_and_ignores_clicks() {
+    fn real_launchpad_shows_the_guide_by_default() {
+        let (mut rig, mut device) = real();
+        device.poll().unwrap();
+        let screen_now = |rig: &mut Rig| screen(&draw_sized(&mut rig.tui, 130, 32));
+        assert!(screen_now(&mut rig).contains("Waiting for the app"));
+
+        let guide = rig.app.guide();
+        rig.tui.set_guide(Some(guide.clone()));
+        let buffer = draw_sized(&mut rig.tui, 130, 32);
+        let cell = |control: Control| -> (String, String) {
+            let r = sized_cell_rect((0, 0), control, GUIDE_CELL_WIDTH);
+            let row = |y: u16| -> String {
+                (r.x..r.right())
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim()
+                    .to_string()
+            };
+            (row(r.y), row(r.y + 1))
+        };
+        assert_eq!(cell(Control::Pad(pad(8, 1))), ("1".into(), "C3".into()));
+        assert_eq!(cell(Control::Pad(pad(1, 1))), ("C3".into(), "root".into()));
+        assert_eq!(
+            cell(Control::Button(Button::Up)),
+            ("Oct +1".into(), "C4".into())
+        );
+        assert_eq!(
+            cell(Control::Button(Button::Left)),
+            ("◄".into(), String::new()),
+            "unlabelled buttons keep their symbol"
+        );
+        let step = sized_cell_rect((0, 0), Control::Pad(pad(8, 1)), GUIDE_CELL_WIDTH);
+        let (r, g, b) = led_rgb(guide.leds[&Control::Pad(pad(8, 1))], Duration::ZERO);
+        assert_eq!(buffer[(step.x, step.y)].bg, Color::Rgb(r, g, b));
+
+        let screen = screen(&buffer);
+        assert!(screen.contains(" Edit "), "{screen}");
+        assert!(screen.contains("Track 1  pattern 1"));
+        assert!(screen.contains("real Launchpad  l: log  q: quit"));
+        assert!(!screen.contains("Instrument MIDI"));
+
+        rig.tui.toggle_log();
+        assert!(screen_now(&mut rig).contains("Instrument MIDI"));
+        rig.tui.toggle_log();
+        assert!(!screen_now(&mut rig).contains("Instrument MIDI"));
+    }
+
+    #[test]
+    fn long_labels_are_cut_to_fit_a_cell() {
+        assert_eq!(fit("Settings"), "Setting");
+        assert_eq!(fit("C#3"), "C#3");
+    }
+
+    #[test]
+    fn real_launchpad_shows_the_log_on_l_and_ignores_clicks() {
         let (mut rig, mut device) = real();
         device.poll().unwrap();
         rig.mouse(left_down(Control::Pad(pad(1, 1))));
@@ -851,10 +972,11 @@ mod tests {
         rig.step();
         assert_eq!(texts(&rig.tui), vec!["1 90 41 64  NoteOn ch1 F3 v100"]);
 
+        rig.tui.toggle_log();
         let screen = screen(&draw(&mut rig.tui));
         assert!(screen.contains("Instrument MIDI"));
         assert!(screen.contains("NoteOn ch1 F3 v100"));
-        assert!(screen.contains("real Launchpad  q: quit"));
+        assert!(screen.contains("real Launchpad  l: guide  q: quit"));
         assert!(!screen.contains("Launchpad X ("));
         assert!(!screen.contains("Cap"));
     }

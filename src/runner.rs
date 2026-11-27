@@ -1,22 +1,26 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::app::App;
 use crate::clock::{RealClock, sleep_until};
+use crate::guide::Guide;
 use crate::midi_port::MidiError;
 use crate::model::Project;
 
 /// How often Launchpad input is handled between ticks.
 const POLL: Duration = Duration::from_millis(1);
+/// How often the guide is refreshed for the TUI.
+const GUIDE_EVERY: Duration = Duration::from_millis(16);
 
 /// Runs an app on its own thread, driven by a `RealClock`.
 pub struct Runner {
     stop: Arc<AtomicBool>,
     thread: JoinHandle<()>,
     errors: Receiver<MidiError>,
+    guide: Arc<Mutex<Option<Guide>>>,
 }
 
 impl Runner {
@@ -27,13 +31,20 @@ impl Runner {
     ) -> Runner {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, errors) = mpsc::channel();
+        let guide = Arc::new(Mutex::new(None));
         let thread = {
             let stop = Arc::clone(&stop);
+            let guide = Arc::clone(&guide);
             std::thread::spawn(move || {
                 let mut report = Reporter::new(tx);
                 let mut clock = RealClock::new(app.bpm());
+                let mut guided: Option<Instant> = None;
                 while !stop.load(Ordering::Relaxed) {
                     report.result(app.poll());
+                    if guided.is_none_or(|t| t.elapsed() >= GUIDE_EVERY) {
+                        *guide.lock().unwrap() = app.guide();
+                        guided = Some(Instant::now());
+                    }
                     if let Some(project) = app.take_change() {
                         on_change(project);
                     }
@@ -55,7 +66,13 @@ impl Runner {
             stop,
             thread,
             errors,
+            guide,
         }
+    }
+
+    /// The app's latest guide, refreshed every `GUIDE_EVERY`.
+    pub fn guide(&self) -> Option<Guide> {
+        self.guide.lock().unwrap().clone()
     }
 
     /// Errors since the last call, repeats collapsed.
@@ -143,6 +160,14 @@ mod tests {
             Ok(())
         }
 
+        fn guide(&self) -> Option<Guide> {
+            let ticks = self.calls.lock().unwrap().ticks.len();
+            Some(Guide {
+                mode: ticks.to_string(),
+                ..Guide::default()
+            })
+        }
+
         /// A change at the 3rd tick, with BPM 3.
         fn take_change(&mut self) -> Option<Project> {
             let mut calls = self.calls.lock().unwrap();
@@ -198,6 +223,23 @@ mod tests {
         let (calls, _) = run(false, Some((5, 15.0)), Duration::from_millis(100));
         let n = calls.ticks.len();
         assert!((5..=8).contains(&n), "{n}: 5 of ~4.2 ms, then ~42 ms each");
+    }
+
+    #[test]
+    fn the_guide_is_refreshed_as_the_app_runs() {
+        let calls = Arc::new(Mutex::new(Calls::default()));
+        let probe = Probe {
+            calls: Arc::clone(&calls),
+            fail: false,
+            tempo_change: None,
+        };
+        let runner = Runner::spawn(probe, |_| {});
+        std::thread::sleep(Duration::from_millis(10));
+        let early: usize = runner.guide().unwrap().mode.parse().unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        let late: usize = runner.guide().unwrap().mode.parse().unwrap();
+        runner.stop();
+        assert!(late > early, "{early} then {late} ticks");
     }
 
     #[test]

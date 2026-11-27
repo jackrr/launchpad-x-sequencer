@@ -3,6 +3,7 @@ pub mod clock;
 pub mod config;
 pub mod edit_view;
 pub mod global;
+pub mod guide;
 pub mod launchpad;
 pub mod midi_port;
 pub mod midir_port;

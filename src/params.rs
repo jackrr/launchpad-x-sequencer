@@ -1,4 +1,5 @@
-use crate::edit_view::{ARROW, OFF, by_velocity, dim};
+use crate::edit_view::{ARROW, OFF, by_velocity, dim, pads};
+use crate::guide::{Guide, note_name, step_list};
 use crate::launchpad::{Button, Control, Led, LedColour, Pad};
 use crate::model::{
     CENTRE, Cc, MAX_STEPS, MAX_VALUE, Note, Step, Track, UNITS_PER_STEP, semitones, tune,
@@ -74,6 +75,54 @@ impl Fader {
             (Fader::Velocity, true) => 8,
             (Fader::Length, true) => UNITS_PER_STEP as i16,
             (Fader::Probability, true) => 10,
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            Fader::Velocity => "Vel",
+            Fader::Cc(Cc::Tune) => "Tune",
+            Fader::Cc(Cc::Position) => "Pos",
+            Fader::Cc(Cc::Density) => "Dens",
+            Fader::Cc(Cc::Grain) => "Grain",
+            Fader::Cc(Cc::Spray) => "Spray",
+            Fader::Length => "Len",
+            Fader::Probability => "Prob",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Fader::Velocity => "Velocity",
+            Fader::Cc(Cc::Tune) => "Tune",
+            Fader::Cc(Cc::Position) => "Position",
+            Fader::Cc(Cc::Density) => "Density",
+            Fader::Cc(Cc::Grain) => "Grain",
+            Fader::Cc(Cc::Spray) => "Spray",
+            Fader::Length => "Length",
+            Fader::Probability => "Probability",
+        }
+    }
+
+    /// Tune in semitones, other CCs in percent of `MAX_VALUE`, length in steps.
+    pub fn format(self, value: i16) -> String {
+        match self {
+            Fader::Cc(Cc::Tune) => format!("{:+}", semitones(value)),
+            Fader::Cc(_) => {
+                let max = i32::from(MAX_VALUE);
+                format!("{}%", (i32::from(value) * 100 + max / 2) / max)
+            }
+            Fader::Velocity => value.to_string(),
+            Fader::Length => crate::guide::steps(value.max(0) as u16),
+            Fader::Probability => format!("{value}%"),
+        }
+    }
+
+    fn unit(self) -> &'static str {
+        match self {
+            Fader::Cc(Cc::Tune) => " st",
+            Fader::Length => " steps",
+            _ => "",
         }
     }
 
@@ -261,6 +310,71 @@ impl ParamPage {
             }),
         );
         leds
+    }
+
+    /// Names the target, labels every pad with the level it sets and the arrows with the nudge,
+    /// and states each fader's value.
+    pub fn guide(&self, track: &Track, profile: &Profile, shift: bool, g: &mut Guide) {
+        g.mode = match &self.target {
+            Target::Base => "Params: track base".to_string(),
+            Target::Steps { steps, note } => {
+                let mut mode = format!("Params: step {}", step_list(steps));
+                if let Some(pitch) = note {
+                    mode += &format!(" note {}", note_name(*pitch));
+                }
+                mode
+            }
+        };
+        for pad in pads() {
+            let fader = FADERS[usize::from(pad.col() - 1)];
+            if !is_mapped(profile, fader) {
+                continue;
+            }
+            let value = match (pad.row(), &self.target, fader) {
+                (1, Target::Base, Fader::Cc(Cc::Tune)) => continue,
+                (1, Target::Base, _) | (1, _, Fader::Velocity | Fader::Length) => {
+                    fader.format(fader.min())
+                }
+                (1, _, _) => "clear".to_string(),
+                (row, ..) => fader.format(fader.levels()[usize::from(row - 2)]),
+            };
+            g.label(Control::Pad(pad), fader.short(), value);
+        }
+        if let Some(fader) = self.touched.filter(|f| is_mapped(profile, *f)) {
+            let by = fader.nudge(shift);
+            let by = match fader {
+                Fader::Cc(Cc::Tune) | Fader::Velocity => by.to_string(),
+                Fader::Probability => format!("{by}%"),
+                Fader::Cc(_) => format!("{:.1}%", f64::from(by) * 100.0 / f64::from(MAX_VALUE)),
+                Fader::Length => crate::guide::steps(by as u16),
+            };
+            g.label(Control::Button(Button::Up), fader.short(), format!("+{by}"));
+            g.label(
+                Control::Button(Button::Down),
+                fader.short(),
+                format!("-{by}"),
+            );
+        }
+        for fader in FADERS {
+            let marker = if self.touched == Some(fader) {
+                "▲▼"
+            } else {
+                "  "
+            };
+            let value = if !is_mapped(profile, fader) {
+                "not mapped".to_string()
+            } else {
+                match self.shown(track, fader) {
+                    Shown::Unset => "unset".to_string(),
+                    Shown::Base(v) => format!("{}{} (base)", fader.format(v), fader.unit()),
+                    Shown::Set(v) if self.is_locked(track, fader) => {
+                        format!("{}{} (locked)", fader.format(v), fader.unit())
+                    }
+                    Shown::Set(v) => format!("{}{}", fader.format(v), fader.unit()),
+                }
+            };
+            g.status(format!("{marker} {:<11} {value}", fader.name()));
+        }
     }
 
     fn colour(&self, track: &Track, profile: &Profile, hue: u8, pad: Pad) -> LedColour {

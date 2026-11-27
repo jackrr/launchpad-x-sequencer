@@ -1,4 +1,5 @@
-use crate::edit_view::{ARROW, OFF, by_velocity, dim};
+use crate::edit_view::{ARROW, OFF, by_velocity, dim, pads};
+use crate::guide::{Guide, root_name, scale_short, step_length_name};
 use crate::launchpad::{Button, Control, Led, LedColour, Pad};
 use crate::model::{Scale, StepLength, Track};
 
@@ -155,6 +156,57 @@ impl Settings {
         leds
     }
 
+    /// Names the page, labels every pad with the setting it applies, ◆ on the current one, and
+    /// the arrows with the pages they go to.
+    pub fn guide(&self, track: &Track, ports: usize, shift: bool, g: &mut Guide) {
+        g.mode = format!("Settings: {}", page_name(self.page));
+        for pad in pads() {
+            let control = Control::Pad(pad);
+            if self.page == Page::Clear {
+                g.label(control, "Clear", if shift { "track" } else { "+Shift" });
+                continue;
+            }
+            let Some(setting) = self.setting(pad, ports) else {
+                continue;
+            };
+            let name = match setting {
+                Setting::Length(n) => n.to_string(),
+                Setting::StepLength(l) => step_length_name(l).to_string(),
+                Setting::Channel(c) => format!("Ch {}", c + 1),
+                Setting::Port(p) => format!("Out {}", p + 1),
+                Setting::Scale(s) => scale_short(s).to_string(),
+                Setting::Root(r) => root_name(r).to_string(),
+            };
+            let current = if Self::is_current(track, setting) {
+                "◆"
+            } else {
+                ""
+            };
+            g.label(control, name, current);
+        }
+        let i = self.index();
+        if i > 0 {
+            g.label(Control::Button(Button::Left), page_name(PAGES[i - 1]), "");
+        }
+        if let Some(next) = PAGES.get(i + 1) {
+            g.label(Control::Button(Button::Right), page_name(*next), "");
+        }
+        let pages: Vec<String> = PAGES
+            .iter()
+            .map(|p| {
+                if *p == self.page {
+                    format!("[{}]", page_name(*p))
+                } else {
+                    page_name(*p).to_string()
+                }
+            })
+            .collect();
+        g.status(format!("Pages: {}", pages.join(" ")));
+        if self.page == Page::Clear {
+            g.status("Shift + any pad clears every pattern of the track");
+        }
+    }
+
     fn colour(&self, track: &Track, hue: u8, pad: Pad, ports: usize) -> LedColour {
         if self.page == Page::Clear {
             return dim(CLEAR_HUE);
@@ -165,6 +217,16 @@ impl Settings {
             Some(_) => dim(hue),
             None => OFF,
         }
+    }
+}
+
+pub fn page_name(page: Page) -> &'static str {
+    match page {
+        Page::Length => "Length",
+        Page::StepLength => "StepLen",
+        Page::Destination => "Dest",
+        Page::Scale => "Scale",
+        Page::Clear => "Clear",
     }
 }
 
