@@ -333,7 +333,14 @@ impl<L: MidiPort, I: MidiPort> Sequencer<L, I> {
     fn draw(&mut self) -> Result<(), MidiError> {
         let hue = HUES[self.selected];
         let mut leds = match self.screen {
-            Screen::Edit => self.view.leds(self.track(), hue, self.playhead()),
+            Screen::Edit => {
+                let track = self.track();
+                let sounding = self
+                    .position
+                    .map(|p| track.sounding(p, self.project.swing))
+                    .unwrap_or_default();
+                self.view.leds(track, hue, self.playhead(), &sounding)
+            }
             Screen::Pattern => self.pattern_leds(),
             Screen::Settings => self.settings.leds(self.track(), hue, self.outputs.len()),
             Screen::Params => {
@@ -2298,10 +2305,7 @@ mod tests {
         assert_eq!(h.app.screen(), Screen::Params);
         assert_eq!(
             *h.app.params().target(),
-            Target::Steps {
-                steps: vec![1, 3],
-                note: None
-            }
+            Target::Steps { steps: vec![1, 3] }
         );
         assert_eq!(h.sim.led(CUSTOM), PARAMS_LIT);
         assert_eq!(led(&h, 6, 1), OFF, "volume unset");
@@ -2460,39 +2464,6 @@ mod tests {
         assert!((70..=130).contains(&c3s), "{c3s} of 200");
         let others = ons(&h).len() - c3s;
         assert_eq!(others, 200 * 6, "other steps always play");
-    }
-
-    #[test]
-    fn hold_step_and_key_then_custom_edits_that_note_only_and_keeps_it() {
-        let mut h = arpeggio();
-        h.press(pad(8, 1));
-        h.press(pad(1, 3));
-        h.release(pad(1, 3));
-        h.press(pad(1, 1));
-        h.tap_button(Button::Custom);
-        h.release(pad(1, 1));
-        h.release(pad(8, 1));
-        assert_eq!(
-            *h.app.params().target(),
-            Target::Steps {
-                steps: vec![0],
-                note: Some(note("C3"))
-            }
-        );
-        h.press(pad(1, 1));
-        h.press(pad(5, 7));
-        let notes = &h.app.project().tracks[0].edited().steps[0].notes;
-        assert_eq!(
-            *notes,
-            vec![
-                Note {
-                    pitch: note("C3"),
-                    velocity: 100,
-                    length: 12
-                },
-                Note::new(note("E3"), 127)
-            ]
-        );
     }
 
     #[test]
@@ -3075,13 +3046,13 @@ mod guide_tests {
         assert_eq!(at(&g, 4, 2), ("Tune", "-5"));
         assert_eq!(at(&g, 1, 2), ("", ""), "no clear for base tune");
         assert_eq!(at(&g, 5, 3), ("Pos", "57%"));
-        assert_eq!(at(&g, 8, 7), ("Len", "16"));
-        assert_eq!(at(&g, 2, 7), ("Len", "1/3"));
+        assert_eq!(at(&g, 8, 7), ("PanSp", "100%"));
+        assert_eq!(at(&g, 2, 7), ("PanSp", "14%"));
         assert_eq!(at(&g, 5, 8), ("Prob", "50%"));
         assert_eq!(button(&g, Button::Up), ("", ""));
         assert!(has(&g, "Volume      unset"), "{:?}", g.status);
         assert!(has(&g, "Position    unset"));
-        assert!(has(&g, "Length      1 steps"));
+        assert!(has(&g, "Pan spray   unset"));
         assert!(has(&g, "Probability 100%"));
 
         h.press(pad(5, 3));
@@ -3104,7 +3075,7 @@ mod guide_tests {
         h.press(pad(1, 3));
         h.tap_button(Button::Custom);
         let g = h.app.guide();
-        assert_eq!(g.mode, "Params: step 2 note E3");
+        assert_eq!(g.mode, "Params: step 2");
         assert_eq!(at(&g, 1, 3), ("Pos", "clear"));
         assert_eq!(at(&g, 1, 1), ("Vol", "clear"));
         assert!(has(&g, "Position    0% (locked)"), "{:?}", g.status);

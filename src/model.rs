@@ -50,16 +50,18 @@ pub enum Cc {
     Spray,
     /// Patch volume.
     Volume,
+    PanSpray,
 }
 
 impl Cc {
-    pub const ALL: [Cc; 6] = [
+    pub const ALL: [Cc; 7] = [
         Cc::Tune,
         Cc::Position,
         Cc::Density,
         Cc::Grain,
         Cc::Spray,
         Cc::Volume,
+        Cc::PanSpray,
     ];
 }
 
@@ -338,13 +340,37 @@ impl Track {
     /// even-numbered steps delayed by `swing` percent.
     pub fn step_starting(&self, position: Tick, swing: u8) -> Option<&Step> {
         let index = self.playhead(position);
-        let delay = if index % 2 == 1 {
+        (position % self.step_length.ticks() == self.swing_delay(index, swing))
+            .then(|| &self.patterns[self.pattern].steps[index])
+    }
+
+    fn swing_delay(&self, index: usize, swing: u8) -> Tick {
+        if index % 2 == 1 {
             self.step_length.swing_delay(swing)
         } else {
             0
-        };
-        (position % self.step_length.ticks() == delay)
-            .then(|| &self.patterns[self.pattern].steps[index])
+        }
+    }
+
+    /// Notes of the edited pattern's active steps still sounding at `position`, with their step.
+    pub fn sounding(&self, position: Tick, swing: u8) -> Vec<(usize, Note)> {
+        let step_ticks = self.step_length.ticks();
+        let loop_ticks = step_ticks * self.length as Tick;
+        let mut sounding = Vec::new();
+        for (i, step) in self.edited().steps[..self.length].iter().enumerate() {
+            let start = i as Tick * step_ticks + self.swing_delay(i, swing);
+            if !step.active || position < start {
+                continue;
+            }
+            let elapsed = (position - start) % loop_ticks;
+            sounding.extend(
+                step.notes
+                    .iter()
+                    .filter(|n| elapsed < n.ticks(self.step_length))
+                    .map(|n| (i, *n)),
+            );
+        }
+        sounding
     }
 }
 
@@ -561,6 +587,32 @@ mod tests {
             .filter(|&p| track.step_starting(p, 75).is_some())
             .collect();
         assert_eq!(starts, vec![0, 36, 48, 72, 108, 120]);
+    }
+
+    #[test]
+    fn notes_sound_for_their_length_from_their_swung_start_and_across_the_wrap() {
+        let mut track = Track::new(0);
+        track.length = 4;
+        let long = Note {
+            length: UNITS_PER_STEP * 2,
+            ..Note::new(60, 100)
+        };
+        let short = Note {
+            length: UNITS_PER_STEP / 2,
+            ..Note::new(64, 100)
+        };
+        track.edited_mut().steps[1] = Step::with(vec![short]);
+        track.edited_mut().steps[3] = Step::with(vec![long]);
+        let at = |track: &Track, p| track.sounding(p, 75);
+        assert_eq!(at(&track, 0), vec![], "step 4 not reached yet");
+        assert_eq!(at(&track, 24), vec![], "step 2 swung late");
+        assert_eq!(at(&track, 36), vec![(1, short)]);
+        assert_eq!(at(&track, 48), vec![]);
+        assert_eq!(at(&track, 84), vec![(3, long)]);
+        assert_eq!(at(&track, 96 + 35), vec![(3, long)], "held over the wrap");
+        assert_eq!(at(&track, 96 + 36), vec![(1, short)]);
+        track.edited_mut().steps[3].active = false;
+        assert_eq!(at(&track, 84), vec![]);
     }
 
     #[test]

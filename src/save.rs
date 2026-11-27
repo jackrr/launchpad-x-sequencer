@@ -324,6 +324,8 @@ struct CcFile {
     spray: Option<i16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     volume: Option<i16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pan_spray: Option<i16>,
 }
 
 impl CcFile {
@@ -337,6 +339,7 @@ impl CcFile {
             grain: v(Cc::Grain),
             spray: v(Cc::Spray),
             volume: v(Cc::Volume),
+            pan_spray: v(Cc::PanSpray),
         })
     }
 
@@ -349,6 +352,7 @@ impl CcFile {
             (Cc::Grain, self.grain),
             (Cc::Spray, self.spray),
             (Cc::Volume, self.volume),
+            (Cc::PanSpray, self.pan_spray),
         ] {
             if let Some(v) = value {
                 check(
@@ -495,7 +499,7 @@ mod tests {
                 velocity: 64,
                 length: 300,
             }],
-            locks: [Some(1), None, Some(2), None, Some(3), Some(4)],
+            locks: [Some(1), None, Some(2), None, Some(3), Some(4), Some(5)],
             probability: Some(100),
         };
         t.patterns[0].steps[0].probability = Some(5);

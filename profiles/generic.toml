@@ -6,3 +6,4 @@ density = { cc = 17 }
 grain = { cc = 18 }
 spray = { cc = 19 }
 volume = { cc = 7 }
+pan_spray = { cc = 21 }

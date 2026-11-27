@@ -56,15 +56,17 @@ The sequencer does all four. `profiles/gr1.toml` sends tune and position as NRPN
 | Grain size | 4 | 5 ms .. 5000 ms | cubic |
 | Spray | 5 | 0 .. full sample | linear |
 | Tune | 67 | −1 .. +1 octave, 64 = 0 | 2^n |
+| Pan spray | 10 | mono .. total stereo | linear |
+| Volume (preset) | 7 | | |
 
 - **Tune** is exponential across ±1 octave, so a semitone *should* be 1/12 of each half of the range: 7-bit ≈ 5.33 steps, 14-bit centre 8192 ± 682.67 per semitone. Verify by ear before relying on it.
 - **Scan (CC11) is playback *speed*** (−2× .. +2×), not position.
 
 Other CCs that may be useful later:
 - 8 cutoff, 9 resonance
-- 10 pan spray, 37 grain forward/reverse bias
+- 37 grain forward/reverse bias
 - 23–26 ADSR (attack, decay, sustain, release)
-- 7 preset volume, 39 master volume, 216 pan
+- 39 master volume, 216 pan
 - 64 sustain/hold, 60 pitch bend range
 - 66 scan key sync, 71 grain clock sync, 217 grain key sync
 - LFO, CV and modulation-matrix depths at 15–22, 27–35, 40–68, 72–117 and above

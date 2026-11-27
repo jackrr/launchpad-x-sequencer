@@ -1,9 +1,7 @@
 use crate::edit_view::{ARROW, OFF, by_velocity, dim, pads};
-use crate::guide::{Guide, note_name, step_list};
+use crate::guide::{Guide, step_list};
 use crate::launchpad::{Button, Control, Led, LedColour, Pad};
-use crate::model::{
-    CENTRE, Cc, MAX_STEPS, MAX_VALUE, Note, Step, Track, UNITS_PER_STEP, semitones, tune,
-};
+use crate::model::{CENTRE, Cc, MAX_VALUE, Track, semitones, tune};
 use crate::profile::Profile;
 
 /// The bottom pad of a column with a lock on the step.
@@ -12,8 +10,6 @@ pub const LOCKED: LedColour = LedColour::Rgb(20, 20, 20);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fader {
     Cc(Cc),
-    /// In 1/`UNITS_PER_STEP` of a step.
-    Length,
     /// Percent.
     Probability,
 }
@@ -26,7 +22,7 @@ pub const FADERS: [Fader; 8] = [
     Fader::Cc(Cc::Density),
     Fader::Cc(Cc::Grain),
     Fader::Cc(Cc::Spray),
-    Fader::Length,
+    Fader::Cc(Cc::PanSpray),
     Fader::Probability,
 ];
 
@@ -40,22 +36,13 @@ impl Fader {
         match self {
             Fader::Cc(Cc::Tune) => TUNE_SEMITONES.map(tune),
             Fader::Cc(_) => CC_LEVELS,
-            Fader::Length => [2, 3, 6, 12, 24, 48, 96],
             Fader::Probability => [10, 25, 33, 50, 66, 75, 100],
-        }
-    }
-
-    pub fn min(self) -> i16 {
-        match self {
-            Fader::Length => 1,
-            Fader::Cc(_) | Fader::Probability => 0,
         }
     }
 
     pub fn max(self) -> i16 {
         match self {
             Fader::Cc(_) => MAX_VALUE,
-            Fader::Length => (MAX_STEPS as u16 * UNITS_PER_STEP) as i16,
             Fader::Probability => 100,
         }
     }
@@ -67,8 +54,7 @@ impl Fader {
             (Fader::Cc(Cc::Tune), true) => 12,
             (Fader::Cc(_), false) => 128,
             (Fader::Cc(_), true) => 1024,
-            (_, false) => 1,
-            (Fader::Length, true) => UNITS_PER_STEP as i16,
+            (Fader::Probability, false) => 1,
             (Fader::Probability, true) => 10,
         }
     }
@@ -81,7 +67,7 @@ impl Fader {
             Fader::Cc(Cc::Density) => "Dens",
             Fader::Cc(Cc::Grain) => "Grain",
             Fader::Cc(Cc::Spray) => "Spray",
-            Fader::Length => "Len",
+            Fader::Cc(Cc::PanSpray) => "PanSp",
             Fader::Probability => "Prob",
         }
     }
@@ -94,12 +80,12 @@ impl Fader {
             Fader::Cc(Cc::Density) => "Density",
             Fader::Cc(Cc::Grain) => "Grain",
             Fader::Cc(Cc::Spray) => "Spray",
-            Fader::Length => "Length",
+            Fader::Cc(Cc::PanSpray) => "Pan spray",
             Fader::Probability => "Probability",
         }
     }
 
-    /// Tune in semitones, other CCs in percent of `MAX_VALUE`, length in steps.
+    /// Tune in semitones, other CCs in percent of `MAX_VALUE`.
     pub fn format(self, value: i16) -> String {
         match self {
             Fader::Cc(Cc::Tune) => format!("{:+}", semitones(value)),
@@ -107,7 +93,6 @@ impl Fader {
                 let max = i32::from(MAX_VALUE);
                 format!("{}%", (i32::from(value) * 100 + max / 2) / max)
             }
-            Fader::Length => crate::guide::steps(value.max(0) as u16),
             Fader::Probability => format!("{value}%"),
         }
     }
@@ -115,7 +100,6 @@ impl Fader {
     fn unit(self) -> &'static str {
         match self {
             Fader::Cc(Cc::Tune) => " st",
-            Fader::Length => " steps",
             _ => "",
         }
     }
@@ -124,7 +108,7 @@ impl Fader {
     fn start(self) -> Option<i16> {
         match self {
             Fader::Cc(_) => Some(CENTRE),
-            Fader::Length | Fader::Probability => None,
+            Fader::Probability => None,
         }
     }
 }
@@ -132,11 +116,11 @@ impl Fader {
 /// What the parameter page edits.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Target {
-    /// The track's base values and last-entered notes.
+    /// The track's base values.
     #[default]
     Base,
-    /// The latest step drives the faders. With a `note`, length edits that note only.
-    Steps { steps: Vec<usize>, note: Option<u8> },
+    /// The latest step drives the faders.
+    Steps { steps: Vec<usize> },
 }
 
 /// A fader's value as shown.
@@ -197,31 +181,29 @@ impl ParamPage {
         let value = if fader == Fader::Cc(Cc::Tune) {
             tune((semitones(current) + by).clamp(-12, 12))
         } else {
-            (current + by).clamp(fader.min(), fader.max())
+            (current + by).clamp(0, fader.max())
         };
         self.set(track, fader, Some(value))
     }
 
-    /// `None` clears a lock, or sets the minimum where there is no lock.
+    /// `None` clears a lock, or sets 0 where there is no lock.
     fn set(&self, track: &mut Track, fader: Fader, value: Option<i16>) -> Option<Cc> {
-        let level = value.unwrap_or(fader.min());
+        let level = value.unwrap_or(0);
         match &self.target {
-            Target::Base => {
-                match fader {
-                    Fader::Length => set_length(track.last_entered.iter_mut(), level),
-                    Fader::Cc(cc) => {
-                        track.base[cc as usize] = Some(level);
-                        return Some(cc);
-                    }
-                    Fader::Probability => track.probability = level as u8,
+            Target::Base => match fader {
+                Fader::Cc(cc) => {
+                    track.base[cc as usize] = Some(level);
+                    Some(cc)
                 }
-                None
-            }
-            Target::Steps { steps, note } => {
+                Fader::Probability => {
+                    track.probability = level as u8;
+                    None
+                }
+            },
+            Target::Steps { steps } => {
                 for &i in steps {
                     let step = &mut track.edited_mut().steps[i];
                     match fader {
-                        Fader::Length => set_length(notes(step, *note), level),
                         Fader::Cc(cc) => step.locks[cc as usize] = value,
                         Fader::Probability => step.probability = value.map(|v| v as u8),
                     }
@@ -232,24 +214,14 @@ impl ParamPage {
     }
 
     pub fn shown(&self, track: &Track, fader: Fader) -> Shown {
-        let set = |v: Option<i16>| v.map_or(Shown::Unset, Shown::Set);
-        let longest = |ns: &[Note]| ns.iter().map(|n| n.length as i16).max();
         match &self.target {
             Target::Base => match fader {
-                Fader::Length => set(longest(&track.last_entered)),
-                Fader::Cc(cc) => set(track.base[cc as usize]),
+                Fader::Cc(cc) => track.base[cc as usize].map_or(Shown::Unset, Shown::Set),
                 Fader::Probability => Shown::Set(i16::from(track.probability)),
             },
-            Target::Steps { steps, note } => {
+            Target::Steps { steps } => {
                 let step = &track.edited().steps[*steps.last().unwrap()];
-                let selected: Vec<Note> = step
-                    .notes
-                    .iter()
-                    .filter(|n| note.is_none_or(|p| n.pitch == p))
-                    .copied()
-                    .collect();
                 match fader {
-                    Fader::Length => set(longest(&selected)),
                     Fader::Cc(cc) => match (step.locks[cc as usize], track.base[cc as usize]) {
                         (Some(v), _) => Shown::Set(v),
                         (None, Some(v)) => Shown::Base(v),
@@ -272,7 +244,6 @@ impl ParamPage {
         match fader {
             Fader::Cc(cc) => step.locks[cc as usize].is_some(),
             Fader::Probability => step.probability.is_some(),
-            Fader::Length => false,
         }
     }
 
@@ -306,13 +277,7 @@ impl ParamPage {
     pub fn guide(&self, track: &Track, profile: &Profile, shift: bool, g: &mut Guide) {
         g.mode = match &self.target {
             Target::Base => "Params: track base".to_string(),
-            Target::Steps { steps, note } => {
-                let mut mode = format!("Params: step {}", step_list(steps));
-                if let Some(pitch) = note {
-                    mode += &format!(" note {}", note_name(*pitch));
-                }
-                mode
-            }
+            Target::Steps { steps } => format!("Params: step {}", step_list(steps)),
         };
         for pad in pads() {
             let fader = FADERS[usize::from(pad.col() - 1)];
@@ -321,7 +286,7 @@ impl ParamPage {
             }
             let value = match (pad.row(), &self.target, fader) {
                 (1, Target::Base, Fader::Cc(Cc::Tune)) => continue,
-                (1, Target::Base, _) | (1, _, Fader::Length) => fader.format(fader.min()),
+                (1, Target::Base, _) => fader.format(0),
                 (1, _, _) => "clear".to_string(),
                 (row, ..) => fader.format(fader.levels()[usize::from(row - 2)]),
             };
@@ -333,7 +298,6 @@ impl ParamPage {
                 Fader::Cc(Cc::Tune) => by.to_string(),
                 Fader::Probability => format!("{by}%"),
                 Fader::Cc(_) => format!("{:.1}%", f64::from(by) * 100.0 / f64::from(MAX_VALUE)),
-                Fader::Length => crate::guide::steps(by as u16),
             };
             g.label(Control::Button(Button::Up), fader.short(), format!("+{by}"));
             g.label(
@@ -397,19 +361,7 @@ impl ParamPage {
 fn is_mapped(profile: &Profile, fader: Fader) -> bool {
     match fader {
         Fader::Cc(cc) => profile.mapping(cc).is_some(),
-        Fader::Length | Fader::Probability => true,
-    }
-}
-
-fn notes(step: &mut Step, note: Option<u8>) -> impl Iterator<Item = &mut Note> {
-    step.notes
-        .iter_mut()
-        .filter(move |n| note.is_none_or(|p| n.pitch == p))
-}
-
-fn set_length<'a>(notes: impl Iterator<Item = &'a mut Note>, length: i16) {
-    for note in notes {
-        note.length = length as u16;
+        Fader::Probability => true,
     }
 }
 
@@ -417,6 +369,7 @@ fn set_length<'a>(notes: impl Iterator<Item = &'a mut Note>, length: i16) {
 mod tests {
     use super::*;
     use crate::edit_view::HUES;
+    use crate::model::{Note, Step};
 
     fn gr1() -> Profile {
         Profile::gr1()
@@ -428,7 +381,7 @@ mod tests {
     const POSITION: u8 = 3;
     const DENSITY: u8 = 4;
     const SPRAY: u8 = 6;
-    const LENGTH: u8 = 7;
+    const PAN_SPRAY: u8 = 7;
     const PROBABILITY: u8 = 8;
 
     fn pad(row: u8, col: u8) -> Pad {
@@ -444,7 +397,6 @@ mod tests {
     fn steps(steps: &[usize]) -> Target {
         Target::Steps {
             steps: steps.to_vec(),
-            note: None,
         }
     }
 
@@ -477,7 +429,7 @@ mod tests {
     }
 
     #[test]
-    fn faders_run_volume_tune_position_density_grain_spray_length_probability() {
+    fn faders_run_volume_tune_position_density_grain_spray_pan_spray_probability() {
         assert_eq!(
             FADERS,
             [
@@ -487,7 +439,7 @@ mod tests {
                 Fader::Cc(Cc::Density),
                 Fader::Cc(Cc::Grain),
                 Fader::Cc(Cc::Spray),
-                Fader::Length,
+                Fader::Cc(Cc::PanSpray),
                 Fader::Probability
             ]
         );
@@ -506,7 +458,7 @@ mod tests {
                 .collect()
         };
         let set = |vs: &[i16]| -> Vec<Shown> { vs.iter().map(|v| Shown::Set(*v)).collect() };
-        for col in [VOLUME, POSITION, DENSITY, 5, SPRAY] {
+        for col in [VOLUME, POSITION, DENSITY, 5, SPRAY, PAN_SPRAY] {
             assert_eq!(
                 at(&mut page, &mut track, col),
                 set(&[2340, 4681, 7021, 9362, 11702, 14042, 16383]),
@@ -518,49 +470,32 @@ mod tests {
             set(&[-12, -7, -5, 0, 5, 7, 12].map(tune))
         );
         assert_eq!(
-            at(&mut page, &mut track, LENGTH),
-            set(&[2, 3, 6, 12, 24, 48, 96]),
-            "⅓ to 16 steps"
-        );
-        assert_eq!(
             at(&mut page, &mut track, PROBABILITY),
             set(&[10, 25, 33, 50, 66, 75, 100])
         );
     }
 
     #[test]
-    fn base_values_go_to_the_track_and_its_last_entered_notes() {
+    fn base_values_go_to_the_track() {
         let mut track = Track::new(0);
-        track.last_entered = vec![Note::new(60, 100), Note::new(64, 50)];
         let mut page = page(Target::Base);
         assert_eq!(
             page.press(&mut track, &gr1(), pad(4, POSITION)),
             Some(Cc::Position)
         );
         assert_eq!(page.press(&mut track, &gr1(), pad(5, PROBABILITY)), None);
-        page.press(&mut track, &gr1(), pad(8, LENGTH));
+        assert_eq!(
+            page.press(&mut track, &gr1(), pad(8, PAN_SPRAY)),
+            Some(Cc::PanSpray)
+        );
         assert_eq!(
             page.press(&mut track, &gr1(), pad(5, VOLUME)),
             Some(Cc::Volume)
         );
         assert_eq!(track.base[Cc::Position as usize], Some(7021));
         assert_eq!(track.base[Cc::Volume as usize], Some(9362));
+        assert_eq!(track.base[Cc::PanSpray as usize], Some(16383));
         assert_eq!(track.probability, 50);
-        assert_eq!(
-            track.last_entered,
-            vec![
-                Note {
-                    pitch: 60,
-                    velocity: 100,
-                    length: 96
-                },
-                Note {
-                    pitch: 64,
-                    velocity: 50,
-                    length: 96
-                }
-            ]
-        );
         assert!(track.edited().steps.iter().all(|s| *s == Step::default()));
     }
 
@@ -568,20 +503,12 @@ mod tests {
     fn the_base_pages_bottom_pad_is_the_minimum_except_tune_which_does_nothing() {
         let mut track = Track::new(0);
         let mut page = page(Target::Base);
-        for col in [VOLUME, POSITION, LENGTH, PROBABILITY] {
+        for col in [VOLUME, POSITION, PROBABILITY] {
             page.press(&mut track, &gr1(), pad(1, col));
         }
         assert_eq!(page.press(&mut track, &gr1(), pad(1, TUNE)), None);
-        assert_eq!(track.base, [None, Some(0), None, None, None, Some(0)]);
+        assert_eq!(track.base, [None, Some(0), None, None, None, Some(0), None]);
         assert_eq!(track.probability, 0);
-        assert_eq!(
-            track.last_entered,
-            vec![Note {
-                pitch: 60,
-                velocity: 100,
-                length: 1
-            }]
-        );
         assert_eq!(column(&page, &track, TUNE)[0], OFF);
         assert_eq!(column(&page, &track, POSITION)[0], dim(HUE));
     }
@@ -606,7 +533,7 @@ mod tests {
         );
         assert_eq!(track.base[Cc::Density as usize], Some(20));
         page.press(&mut track, &gr1(), pad(1, DENSITY));
-        assert_eq!(track.edited().steps[3].locks, [None; 6]);
+        assert_eq!(track.edited().steps[3].locks, [None; 7]);
         assert_eq!(page.shown(&track, Fader::Cc(Cc::Density)), Shown::Base(20));
     }
 
@@ -638,42 +565,6 @@ mod tests {
     }
 
     #[test]
-    fn with_a_note_selected_length_edits_only_that_note() {
-        let mut track = track_with(&[(0, vec![Note::new(60, 100), Note::new(64, 50)])]);
-        let mut page = page(Target::Steps {
-            steps: vec![0],
-            note: Some(64),
-        });
-        page.press(&mut track, &gr1(), pad(5, LENGTH));
-        page.press(&mut track, &gr1(), pad(4, POSITION));
-        let step = &track.edited().steps[0];
-        assert_eq!(step.notes[0], Note::new(60, 100));
-        assert_eq!(
-            step.notes[1],
-            Note {
-                pitch: 64,
-                velocity: 50,
-                length: 12
-            }
-        );
-        assert_eq!(
-            step.locks[Cc::Position as usize],
-            Some(7021),
-            "locks are per step"
-        );
-    }
-
-    #[test]
-    fn length_sets_every_note_on_the_step_and_its_bottom_pad_is_the_minimum() {
-        let mut track = track_with(&[(0, vec![Note::new(60, 100), Note::new(64, 50)])]);
-        let mut page = page(steps(&[0]));
-        page.press(&mut track, &gr1(), pad(3, LENGTH));
-        assert!(track.edited().steps[0].notes.iter().all(|n| n.length == 3));
-        page.press(&mut track, &gr1(), pad(1, LENGTH));
-        assert!(track.edited().steps[0].notes.iter().all(|n| n.length == 1));
-    }
-
-    #[test]
     fn nudge_steps_the_last_touched_fader_finely_or_coarsely_and_clamps() {
         let mut track = Track::new(0);
         let mut page = page(Target::Base);
@@ -702,21 +593,11 @@ mod tests {
         page.nudge(&mut track, &gr1(), false, true);
         assert_eq!(track.base[Cc::Tune as usize], Some(tune(0)));
 
-        let mut sizes = Vec::new();
-        for col in [LENGTH, PROBABILITY] {
-            page.press(&mut track, &gr1(), pad(5, col));
-            let fader = FADERS[usize::from(col - 1)];
-            let value = |p: &ParamPage, t: &Track| match p.shown(t, fader) {
-                Shown::Set(v) => v,
-                other => panic!("{other:?}"),
-            };
-            let start = value(&page, &track);
-            page.nudge(&mut track, &gr1(), true, false);
-            let fine = value(&page, &track) - start;
-            page.nudge(&mut track, &gr1(), true, true);
-            sizes.push((fine, value(&page, &track) - start - fine));
-        }
-        assert_eq!(sizes, vec![(1, 6), (1, 10)]);
+        page.press(&mut track, &gr1(), pad(5, PROBABILITY));
+        page.nudge(&mut track, &gr1(), true, false);
+        assert_eq!(track.probability, 51);
+        page.nudge(&mut track, &gr1(), true, true);
+        assert_eq!(track.probability, 61);
 
         page.press(&mut track, &gr1(), pad(2, PROBABILITY));
         for _ in 0..3 {
@@ -749,16 +630,6 @@ mod tests {
         page.press(&mut track, &gr1(), pad(1, PROBABILITY));
         page.nudge(&mut track, &gr1(), false, false);
         assert_eq!(track.edited().steps[0].probability, Some(99));
-    }
-
-    #[test]
-    fn length_on_an_empty_step_does_nothing() {
-        let mut track = Track::new(0);
-        let mut page = page(steps(&[0]));
-        page.press(&mut track, &gr1(), pad(5, LENGTH));
-        page.nudge(&mut track, &gr1(), true, false);
-        assert_eq!(track.edited().steps[0], Step::default());
-        assert_eq!(column(&page, &track, LENGTH)[1..], [OFF; 7]);
     }
 
     #[test]
@@ -823,7 +694,7 @@ mod tests {
         assert_eq!(page.nudge(&mut track, &profile, true, false), None);
         assert_eq!(track.base[Cc::Density as usize], Some(7021));
         let leds = page.leds(&track, &profile, HUE);
-        for col in [TUNE, DENSITY, 5, SPRAY] {
+        for col in [TUNE, DENSITY, 5, SPRAY, PAN_SPRAY] {
             for row in 1..=8 {
                 let led = leds
                     .iter()

@@ -53,7 +53,7 @@ One pass through the whole design, to catch anything that is correct in isolatio
 - [ ] Copy (Shift + hold source, tap targets) for steps, patterns and tracks; clear (Shift + tap) for steps and patterns.
 - [ ] Track settings (Shift + Custom): length, step length, destination, scale/root; changes while playing apply at once.
 - [ ] Clear page (5th settings page, all pads dim red): Shift + tap any pad resets the track, keeping channel, port, mute and playing pattern; a plain tap does nothing.
-- [ ] Parameter page (Custom): base values with no step held; locks with one or several steps held; hold step + key + Custom edits one note; ↑ / ↓ fine nudge, Shift coarse; bottom pad clears a lock.
+- [ ] Parameter page (Custom): base values with no step held; locks with one or several steps held; ↑ / ↓ fine nudge, Shift coarse; bottom pad clears a lock.
 - [ ] Global page (Shift + Session): tap tempo, ↑ / ↓ BPM, digits readable, swing fader audibly swings.
 
 ## 4. GR-1 (JAC-109, JAC-108)
@@ -65,6 +65,7 @@ Needs the USB-MIDI cable: plug marked OUT into the GR-1's MIDI IN. Config: one `
 - [x] Tracks 1–4 play GR-1 parts 1–4 in multitimbral mode, each on its own channel.
 - [x] Stop silences everything (all-notes-off); no hung notes after stop, mute, channel change or cable replug.
 - [x] Each fader moves the right GR-1 parameter: position (NRPN), tune (NRPN), density CC3, grain size CC4, spray CC5.
+- [ ] Pan spray fader (column 7) moves GR-1 pan spray, CC 10.
 - [x] CCs/NRPNs on one part's channel affect only that part.
 - [x] Tune: −12/−7/−5/0/+5/+7/+12 sound like those intervals (14-bit centre 8192, 682.67 per semitone). Adjust the profile if not.
 - [x] A lock is heard on its step only, then the base value returns.

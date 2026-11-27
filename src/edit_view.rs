@@ -262,8 +262,7 @@ impl EditView {
             .collect()
     }
 
-    /// What the parameter page edits: the held steps, and the latest key held with them.
-    /// Keys held now no longer remove their notes.
+    /// What the parameter page edits: the held steps. Keys held now no longer remove their notes.
     pub fn latch(&mut self) -> Target {
         self.keep_notes();
         if self.held_steps.is_empty() {
@@ -271,7 +270,6 @@ impl EditView {
         }
         Target::Steps {
             steps: self.held_steps.iter().map(|h| h.step).collect(),
-            note: self.pressed_keys.last().map(|k| k.pitch),
         }
     }
 
@@ -305,15 +303,21 @@ impl EditView {
         keys().any(|pad| key_pitch(track, self.octave + by, pad).is_some())
     }
 
-    /// Every pad and the four arrows.
-    pub fn leds(&self, track: &Track, hue: u8, playhead: Option<usize>) -> Vec<Led> {
+    /// Every pad and the four arrows. `sounding` is each note still playing, with its step.
+    pub fn leds(
+        &self,
+        track: &Track,
+        hue: u8,
+        playhead: Option<usize>,
+        sounding: &[(usize, Note)],
+    ) -> Vec<Led> {
         let mut leds: Vec<Led> = (1..=8)
             .flat_map(|row| (1..=8).map(move |col| Pad::new(row, col).unwrap()))
             .map(|pad| Led {
                 control: Control::Pad(pad),
                 colour: match self.area(pad) {
-                    Area::Step(step) => self.step_colour(track, hue, step, playhead),
-                    Area::Key => self.key_colour(track, hue, pad, playhead),
+                    Area::Step(step) => self.step_colour(track, hue, step, playhead, sounding),
+                    Area::Key => self.key_colour(track, hue, pad, playhead, sounding),
                 },
             })
             .collect();
@@ -433,12 +437,13 @@ impl EditView {
         hue: u8,
         step: usize,
         playhead: Option<usize>,
+        sounding: &[(usize, Note)],
     ) -> LedColour {
         let s = &track.edited().steps[step];
         let loudest = s.notes.iter().map(|n| n.velocity).max();
         if self.held_steps.iter().any(|h| h.step == step) {
             held_step(hue)
-        } else if playhead == Some(step) {
+        } else if playhead == Some(step) || sounding.iter().any(|(s, _)| *s == step) {
             PLAYHEAD
         } else if step >= track.length {
             OFF
@@ -451,28 +456,39 @@ impl EditView {
         }
     }
 
-    fn key_colour(&self, track: &Track, hue: u8, pad: Pad, playhead: Option<usize>) -> LedColour {
+    fn key_colour(
+        &self,
+        track: &Track,
+        hue: u8,
+        pad: Pad,
+        playhead: Option<usize>,
+        sounding: &[(usize, Note)],
+    ) -> LedColour {
         let Some(pitch) = self.pitch(track, pad) else {
             return OFF;
         };
-        let loudest = |step: Option<usize>| {
-            let s = &track.edited().steps[step?];
-            s.notes
-                .iter()
-                .filter(|n| n.pitch == pitch)
-                .map(|n| n.velocity)
-                .max()
+        let steps = &track.edited().steps;
+        let loudest = |notes: &mut dyn Iterator<Item = &Note>| {
+            notes.filter(|n| n.pitch == pitch).map(|n| n.velocity).max()
         };
-        let playing = playhead.filter(|p| track.edited().steps[*p].active);
+        let held = self.held_step().map(|s| &steps[s].notes);
+        let playing = playhead
+            .filter(|p| steps[*p].active)
+            .map(|p| &steps[p].notes);
         if self
             .pressed_keys
             .iter()
             .any(|k| k.sounding && k.pitch == pitch)
         {
             PRESSED_KEY
-        } else if let Some(velocity) = loudest(self.held_step()) {
+        } else if let Some(velocity) = loudest(&mut held.into_iter().flatten()) {
             by_velocity(hue, velocity)
-        } else if let Some(velocity) = loudest(playing) {
+        } else if let Some(velocity) = loudest(
+            &mut playing
+                .into_iter()
+                .flatten()
+                .chain(sounding.iter().map(|(_, n)| n)),
+        ) {
             by_velocity(WHITE, velocity)
         } else if is_root(track, pad) {
             dim(hue)
@@ -612,15 +628,15 @@ mod tests {
     fn page_arrows_light_only_toward_an_existing_page() {
         let mut view = EditView::default();
         let mut track = Track::new(0);
-        let leds = view.leds(&track, HUES[0], None);
+        let leds = view.leds(&track, HUES[0], None, &[]);
         assert_eq!(colour(&leds, Control::Button(Button::Left)), OFF);
         assert_eq!(colour(&leds, Control::Button(Button::Right)), OFF);
         track.length = 64;
-        let leds = view.leds(&track, HUES[0], None);
+        let leds = view.leds(&track, HUES[0], None, &[]);
         assert_eq!(colour(&leds, Control::Button(Button::Left)), OFF);
         assert_eq!(colour(&leds, Control::Button(Button::Right)), ARROW);
         view.arrow(&track, Button::Right);
-        let leds = view.leds(&track, HUES[0], None);
+        let leds = view.leds(&track, HUES[0], None, &[]);
         assert_eq!(colour(&leds, Control::Button(Button::Left)), ARROW);
         assert_eq!(colour(&leds, Control::Button(Button::Right)), OFF);
     }
@@ -685,7 +701,7 @@ mod tests {
         track.root = 0;
         assert_eq!(row(&track, 1), names(&["C3", "C#3", "D3", "D#3"]));
         assert_eq!(row(&track, 2), names(&["F3", "F#3", "G3", "G#3"]));
-        let leds = view.leds(&track, HUES[0], None);
+        let leds = view.leds(&track, HUES[0], None, &[]);
         assert_eq!(pad_colour(&leds, 3, 3), dim(HUES[0]), "C4 is a root");
     }
 
@@ -705,7 +721,7 @@ mod tests {
         );
         assert_eq!(view.pitch(&track, pad(1, 1)), Some(note("C8")));
         assert_eq!(view.pitch(&track, pad(1, 6)), None, "A8 is above 127");
-        let leds = view.leds(&track, HUES[0], None);
+        let leds = view.leds(&track, HUES[0], None, &[]);
         assert_eq!(colour(&leds, Control::Button(Button::Up)), OFF);
         assert_eq!(colour(&leds, Control::Button(Button::Down)), ARROW);
         assert_eq!(pad_colour(&leds, 1, 6), OFF, "out-of-range keys are unlit");
@@ -715,7 +731,7 @@ mod tests {
         assert_eq!(view.octave(), -7);
         assert_eq!(view.pitch(&track, pad(1, 1)), None, "below 0");
         assert_eq!(view.pitch(&track, pad(4, 8)), Some(note("E-2")));
-        let leds = view.leds(&track, HUES[0], None);
+        let leds = view.leds(&track, HUES[0], None, &[]);
         assert_eq!(colour(&leds, Control::Button(Button::Down)), OFF);
     }
 
@@ -724,7 +740,7 @@ mod tests {
         let mut view = EditView::default();
         let track = Track::new(0);
         let arrows = |view: &EditView| {
-            let leds = view.leds(&track, HUES[0], None);
+            let leds = view.leds(&track, HUES[0], None, &[]);
             (
                 colour(&leds, Control::Button(Button::Up)),
                 colour(&leds, Control::Button(Button::Down)),
@@ -768,7 +784,7 @@ mod tests {
     #[test]
     fn idle_keys_are_dim_white_with_roots_in_dim_hue() {
         let view = EditView::default();
-        let leds = view.leds(&Track::new(0), HUES[3], None);
+        let leds = view.leds(&Track::new(0), HUES[3], None, &[]);
         for (row, col) in [(1, 1), (1, 8), (2, 5), (3, 2), (4, 6)] {
             assert_eq!(
                 pad_colour(&leds, row, col),
@@ -796,7 +812,7 @@ mod tests {
         ]);
         track.length = 20;
         let hue = HUES[2];
-        let leds = EditView::default().leds(&track, hue, None);
+        let leds = EditView::default().leds(&track, hue, None, &[]);
         assert_eq!(pad_colour(&leds, 8, 1), by_velocity(hue, 127));
         assert_eq!(pad_colour(&leds, 8, 2), by_velocity(hue, 1));
         assert_eq!(pad_colour(&leds, 8, 3), INACTIVE_STEP);
@@ -825,10 +841,10 @@ mod tests {
     fn playhead_is_white_and_a_held_step_flashes_hue_and_white() {
         let mut track = track_with(&[(0, Step::with(vec![Note::new(60, 100)]))]);
         let mut view = EditView::default();
-        let leds = view.leds(&track, HUES[0], Some(1));
+        let leds = view.leds(&track, HUES[0], Some(1), &[]);
         assert_eq!(pad_colour(&leds, 8, 2), PLAYHEAD);
         view.press_step(&mut track, pad(8, 1), 0, T0, false);
-        let leds = view.leds(&track, HUES[0], Some(0));
+        let leds = view.leds(&track, HUES[0], Some(0), &[]);
         assert_eq!(pad_colour(&leds, 8, 1), held_step(HUES[0]));
         view.release_step(&mut track, pad(8, 1), LONG);
         assert_eq!(view.held_step(), None);
@@ -838,7 +854,7 @@ mod tests {
     fn playhead_on_the_other_page_is_not_shown() {
         let mut track = Track::new(0);
         track.length = 64;
-        let leds = EditView::default().leds(&track, HUES[0], Some(40));
+        let leds = EditView::default().leds(&track, HUES[0], Some(40), &[]);
         assert!(leds.iter().all(|l| l.colour != PLAYHEAD));
     }
 
@@ -857,7 +873,7 @@ mod tests {
         let hue = HUES[1];
         let mut view = EditView::default();
         view.press_step(&mut track, pad(8, 1), 0, T0, false);
-        let leds = view.leds(&track, hue, Some(1));
+        let leds = view.leds(&track, hue, Some(1), &[]);
         assert_eq!(pad_colour(&leds, 1, 1), by_velocity(hue, 127), "C3 held");
         assert_eq!(
             pad_colour(&leds, 1, 3),
@@ -883,7 +899,23 @@ mod tests {
                 ..Step::default()
             },
         )]);
-        let leds = EditView::default().leds(&track, HUES[0], Some(0));
+        let leds = EditView::default().leds(&track, HUES[0], Some(0), &[]);
+        assert_eq!(pad_colour(&leds, 1, 2), SCALE_KEY);
+    }
+
+    #[test]
+    fn a_sounding_note_keeps_its_step_and_key_lit_white_after_the_playhead_moves_on() {
+        let d3 = Note {
+            length: UNITS_PER_STEP * 3,
+            ..Note::new(note("D3"), 100)
+        };
+        let track = track_with(&[(0, Step::with(vec![d3]))]);
+        let leds = EditView::default().leds(&track, HUES[0], Some(2), &[(0, d3)]);
+        assert_eq!(pad_colour(&leds, 8, 1), PLAYHEAD);
+        assert_eq!(pad_colour(&leds, 8, 3), PLAYHEAD);
+        assert_eq!(pad_colour(&leds, 1, 2), by_velocity(WHITE, 100));
+        let leds = EditView::default().leds(&track, HUES[0], Some(3), &[]);
+        assert_eq!(pad_colour(&leds, 8, 1), by_velocity(HUES[0], 100));
         assert_eq!(pad_colour(&leds, 1, 2), SCALE_KEY);
     }
 
@@ -892,7 +924,7 @@ mod tests {
         let mut track = Track::new(0);
         let mut view = EditView::default();
         assert_eq!(view.press_key(&mut track, pad(1, 1), 100), Some(note("C3")));
-        let leds = view.leds(&track, HUES[0], None);
+        let leds = view.leds(&track, HUES[0], None, &[]);
         assert_eq!(pad_colour(&leds, 1, 1), PRESSED_KEY);
         assert_eq!(pad_colour(&leds, 1, 8), dim(HUES[0]), "C4 not pressed");
         view.arrow(&track, Button::Up);
@@ -1106,7 +1138,7 @@ mod tests {
         let mut view = EditView::default();
         hold(&mut view, &mut track, pad(8, 1));
         assert_eq!(view.press_key(&mut track, pad(1, 1), 100), None);
-        let leds = view.leds(&track, HUES[0], None);
+        let leds = view.leds(&track, HUES[0], None, &[]);
         assert_eq!(
             pad_colour(&leds, 1, 1),
             by_velocity(HUES[0], 100),
@@ -1116,7 +1148,7 @@ mod tests {
         assert_eq!(view.release_key(&mut track, pad(1, 1)), None);
         view.release_step(&mut track, pad(8, 1), T0);
         assert!(track.edited().steps[0].notes.is_empty());
-        let leds = view.leds(&track, HUES[0], None);
+        let leds = view.leds(&track, HUES[0], None, &[]);
         assert_eq!(pad_colour(&leds, 8, 1), faint(HUES[0]), "now empty");
     }
 
@@ -1134,7 +1166,7 @@ mod tests {
     }
 
     #[test]
-    fn latching_targets_the_held_steps_and_the_latest_key_and_keeps_its_note() {
+    fn latching_targets_the_held_steps_and_keeps_held_keys_notes() {
         let mut track = track_with(&[(2, Step::with(vec![Note::new(C3, 100)]))]);
         let mut view = EditView::default();
         assert_eq!(view.latch(), Target::Base);
@@ -1142,13 +1174,7 @@ mod tests {
         hold(&mut view, &mut track, pad(8, 3));
         view.press_key(&mut track, pad(1, 3), 90);
         view.press_key(&mut track, pad(1, 1), 90);
-        assert_eq!(
-            view.latch(),
-            Target::Steps {
-                steps: vec![0, 2],
-                note: Some(C3)
-            }
-        );
+        assert_eq!(view.latch(), Target::Steps { steps: vec![0, 2] });
         view.select(&track);
         assert_eq!(view.release_key(&mut track, pad(1, 1)), None);
         assert_eq!(view.release_key(&mut track, pad(1, 3)), Some((0, E3)));
@@ -1386,7 +1412,7 @@ mod tests {
         let mut track = track_with(&[(0, Step::with(vec![Note::new(E3, 100)]))]);
         let mut view = EditView::default();
         shift_hold(&mut view, &mut track, pad(8, 1));
-        let leds = view.leds(&track, HUES[0], None);
+        let leds = view.leds(&track, HUES[0], None, &[]);
         assert_eq!(pad_colour(&leds, 8, 1), held_step(HUES[0]));
         assert_eq!(pad_colour(&leds, 1, 3), by_velocity(HUES[0], 100));
     }
